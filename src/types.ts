@@ -17,6 +17,9 @@ export interface BotConfig {
     cooldownMinutes: number;
     whitelistEnabled?: boolean;
     whitelistSymbols?: string[];
+    dynamicWeekendSpikeEnabled?: boolean; // Dynamic spike threshold (2.5% weekend / 2.3% weekday) khusus Anti-Martingale (default: true)
+    weekendSpikeMinPercent?: number;      // Threshold weekend (Sabtu 00:00 - Minggu 23:59 WIB, default: 2.5)
+    weekdaySpikeMinPercent?: number;      // Threshold weekday (Senin 00:00 - Jumat 23:59 WIB, default: 2.3)
     dataSource?: 'WEBSOCKET' | 'POLLING';
     pollingIntervalMs?: number;
     skipBottomRejectionEnabled?: boolean;
@@ -814,6 +817,13 @@ export interface EngineStatus {
     lowThreshold: number;
     highThreshold: number;
     hysteresisBuffer: number;
+  };
+  antiMartingaleSpikeStatus?: {
+    enabled: boolean;
+    currentThreshold: number;
+    periodName: 'Weekend' | 'Weekday';
+    isWeekend: boolean;
+    wibDayName: string;
   };
   macroCooldown?: {
     longUntil?: number;

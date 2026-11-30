@@ -226,6 +226,7 @@
             <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
               <span class="badge-btc-header-tag" id="btc-header-quick-tag" style="display: none;" title="BTC Macro Trend Status">BTC: $--</span>
               <span class="badge-tag" id="am-auto-ladder-header-tag" style="display: none; padding: 3px 8px; border-radius: 4px; font-weight: 700; font-size: 11px;">🪜 Ladder: Standby</span>
+              <span class="badge-tag" id="am-spike-threshold-header-tag" style="display: none; padding: 3px 8px; border-radius: 4px; font-weight: 700; font-size: 11px; background: rgba(46, 213, 115, 0.12); color: #2ed573; border: 1px solid rgba(46, 213, 115, 0.35);" title="Target Spike Dinamis Anti-Martingale (WIB)">⚡ Spike: --%</span>
               <span class="badge-margin-tag" id="active-margin-tag" style="display: none;">Margin Aktif: $0.00 USDT</span>
               <span class="badge-floating-tag" id="active-floating-pnl-tag" style="display: none; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-size: 11px;">Floating: +$0.00</span>
               <span class="tag-counter" id="active-count-tag">0 Posisi</span>
@@ -2176,6 +2177,31 @@
                 <label>Target TP3 / Runner (%)</label>
                 <input type="number" id="cfg-tp3-pct" step="0.1" class="form-control" placeholder="4.5">
                 <small class="form-hint">Target tangkapan dump besar (Tangga terakhir)</small>
+              </div>
+            </div>
+          </div>
+
+          <!-- DYNAMIC WEEKEND SPIKE THRESHOLD (ANTI-MARTINGALE LONG) -->
+          <div class="form-row" style="background: rgba(46, 213, 115, 0.04); border: 1px dashed rgba(46, 213, 115, 0.35); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 16px;">
+            <div class="form-group" style="grid-column: span 2; margin-bottom: 8px;">
+              <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; color: #2ed573;">
+                <input type="checkbox" id="cfg-am-dynamic-spike-enabled" onchange="toggleAmDynamicSpikeInput()" style="width: 16px; height: 16px; accent-color: #2ed573;">
+                🚀 Dynamic Spike Threshold Anti-Martingale (WIB / UTC+7) <span class="badge-tag" style="background: rgba(46, 213, 115, 0.15); color: #2ed573; border: 1px solid rgba(46, 213, 115, 0.3);">WIB Calendar Mode</span>
+              </label>
+              <small class="form-hint">Khusus strategi <b>Wick Sniper Anti-Martingale (LONG)</b>. Menyesuaikan ambang batas lonjakan (spike) otomatis berdasarkan kalender WIB: <b>2.5% saat Weekend</b> (Sabtu 00:00 s/d Minggu 23:59 WIB) untuk memfilter volatilitas liar akhir pekan, dan <b>2.3% saat Weekday</b> (Senin 00:00 s/d Jumat 23:59 WIB). Jika dinonaktifkan, menggunakan batas manual di atas.</small>
+            </div>
+
+            <div id="am-dynamic-spike-params-group" style="grid-column: span 2; display: flex; gap: 12px; flex-wrap: wrap;">
+              <div class="form-group" style="flex: 1; min-width: 160px;">
+                <label>Threshold Weekend (Sabtu-Minggu, %)</label>
+                <input type="number" id="cfg-am-spike-weekend" step="0.1" class="form-control" placeholder="2.5" value="2.5">
+                <small class="form-hint">Sabtu 00:00 s/d Minggu 23:59 WIB (Default 2.5%)</small>
+              </div>
+
+              <div class="form-group" style="flex: 1; min-width: 160px;">
+                <label>Threshold Weekday (Senin-Jumat, %)</label>
+                <input type="number" id="cfg-am-spike-weekday" step="0.1" class="form-control" placeholder="2.3" value="2.3">
+                <small class="form-hint">Senin 00:00 s/d Jumat 23:59 WIB (Default 2.3%)</small>
               </div>
             </div>
           </div>

@@ -32,6 +32,7 @@ export class SpikeScanner {
   private userId: string;
   private tickerListenerAttached: boolean = false;
   private suppressExhaustion: boolean = false;
+  private isAntiMartingale: boolean = false;
 
   constructor(config: BotConfig['scanner'], userId: string = 'admin') {
     this.config = config;
@@ -269,6 +270,21 @@ export class SpikeScanner {
     this.suppressExhaustion = suppress;
   }
 
+  public setIsAntiMartingale(isAntiM: boolean) {
+    this.isAntiMartingale = isAntiM;
+  }
+
+  public getEffectiveSpikeMinPercent(now: number = Date.now()): number {
+    if (this.isAntiMartingale && this.config.dynamicWeekendSpikeEnabled !== false) {
+      const wibDate = new Date(now + 7 * 3600 * 1000);
+      const day = wibDate.getUTCDay(); // 0 = Minggu, 6 = Sabtu
+      return (day === 0 || day === 6)
+        ? (this.config.weekendSpikeMinPercent ?? 2.5)
+        : (this.config.weekdaySpikeMinPercent ?? 2.3);
+    }
+    return this.config.spikeMinPercent ?? 2.0;
+  }
+
   public start() {
     this.config.enabled = true;
     if (!this.tickerListenerAttached) {
@@ -404,8 +420,9 @@ export class SpikeScanner {
 
       const surgePct = ((currentPrice - startPrice) / startPrice) * 100;
 
+      const minSpikeThreshold = this.getEffectiveSpikeMinPercent(now);
       // Cek apakah lonjakan melampaui batas pemicu (Spike Trigger)
-      if (surgePct >= this.config.spikeMinPercent) {
+      if (surgePct >= minSpikeThreshold) {
         // Cek apakah koin sedang cooldown
         if (this.isCoolingDown(symbol)) {
           continue;

@@ -667,7 +667,9 @@ export class WickSniperEngine {
 
   private syncScannerLifecycle() {
     const strat = this.config.triggerStrategy || 'SMART_MONEY';
-    this.scanner.setSuppressExhaustion(strat === 'WICK_SNIPER_ANTI_MARTINGALE');
+    const isAntiM = strat === 'WICK_SNIPER_ANTI_MARTINGALE';
+    this.scanner.setSuppressExhaustion(isAntiM);
+    this.scanner.setIsAntiMartingale(isAntiM);
     if (!this.isRunning) return;
     if (strat !== 'SMART_MONEY') {
       this.scanner.start();
@@ -764,7 +766,11 @@ export class WickSniperEngine {
     }
 
     logger.log('SUCCESS', `🚀 [WICK SNIPER ENGINE AKTIF] Mode: ${this.config.tradingMode} | Leverage: ${this.config.leverage}x`);
-    logger.log('INFO', `🎯 Target Spike: >= +${this.config.scanner.spikeMinPercent}% dalam ${this.config.scanner.spikeLookbackSeconds}s | TP: ${this.config.exit.takeProfitPct}% | Hard SL: ${this.config.exit.hardStopLossPct}%`);
+    const isAntiMStart = this.config.triggerStrategy === 'WICK_SNIPER_ANTI_MARTINGALE';
+    const effectiveSpikeStr = isAntiMStart
+      ? `${this.getAntiMartingaleSpikeThreshold().threshold}% (${this.getAntiMartingaleSpikeThreshold().periodName} WIB)`
+      : `${this.config.scanner.spikeMinPercent}%`;
+    logger.log('INFO', `🎯 Target Spike: >= +${effectiveSpikeStr} dalam ${this.config.scanner.spikeLookbackSeconds}s | TP: ${this.config.exit.takeProfitPct}% | Hard SL: ${this.config.exit.hardStopLossPct}%`);
 
     await binanceFutures.syncTime();
     await binanceFutures.loadExchangeInfo();
@@ -1063,6 +1069,21 @@ export class WickSniperEngine {
       return; // Anti-Martingale wajib LONG; abaikan sinyal Exhaustion Reversal SHORT
     }
     const defaultSide: 'SHORT' | 'LONG' = isAntiMartingaleLong ? 'LONG' : 'SHORT';
+
+    // Evaluasi Ambang Batas Dynamic Spike (Weekend 2.5% vs Weekday 2.3% WIB) khusus Anti-Martingale
+    if (isAntiMartingaleLong) {
+      const amSpike = this.getAntiMartingaleSpikeThreshold(alert.timestamp || Date.now());
+      if (alert.surgePct < amSpike.threshold) {
+        const reason = `Lonjakan +${alert.surgePct.toFixed(2)}% di bawah batas pemicu Anti-Martingale (+${amSpike.threshold}% ${amSpike.periodName} WIB)`;
+        logger.log(
+          'INFO',
+          `🛡️ [DYNAMIC SPIKE SKIP] ${alert.symbol}: ${reason}.`,
+          alert.symbol
+        );
+        this.recordSkippedSpike(alert, reason, defaultSide);
+        return;
+      }
+    }
     if (!alert.isExhaustion && this.config.triggerStrategy === 'HYBRID') {
       const sm = await binanceFutures.getSmartMoneyMetrics(alert.symbol, this.config.smartMoney?.period || '5m');
       if (sm && sm.whaleShortRatio < (this.config.smartMoney?.thresholdShortRatio || 0.55)) {
@@ -1647,11 +1668,16 @@ export class WickSniperEngine {
           symbol
         );
       } else if (isAntiMartingaleLong) {
+        const amSpike = this.getAntiMartingaleSpikeThreshold(alert.timestamp || Date.now());
         alert.paramsSnapshot = {
           ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
           strategy: 'WICK_SNIPER_ANTI_MARTINGALE',
+          spikeMinPercent: amSpike.threshold,
+          dynamicWeekendSpikeEnabled: amSpike.isDynamic,
+          dynamicSpikePeriod: amSpike.periodName,
+          dynamicSpikeDayWib: amSpike.wibDayName,
         };
-        logger.log('SNIPER', `🚀 [ANTI-MARTINGALE SPIKE] ${symbol} melonjak +${alert.surgePct}% dalam ${alert.lookbackSeconds}s! Menembakkan Jaring Pyramiding LONG ke atas...`, symbol);
+        logger.log('SNIPER', `🚀 [ANTI-MARTINGALE SPIKE] ${symbol} melonjak +${alert.surgePct}% dalam ${alert.lookbackSeconds}s (Threshold: ${amSpike.threshold}% ${amSpike.periodName} WIB)! Menembakkan Jaring Pyramiding LONG ke atas...`, symbol);
       } else {
         alert.paramsSnapshot = {
           ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
@@ -1923,10 +1949,11 @@ export class WickSniperEngine {
         ? 'WICK_SNIPER_ANTI_MARTINGALE'
         : 'WICK_SNIPER';
     const exhaustionDetail = alert?.exhaustionDetail;
+    const amSpike = this.getAntiMartingaleSpikeThreshold();
     const entryReason = isExhaustion
       ? `🎯 Top Gainer Exhaustion Reversal (${exhaustionDetail || 'MA7 Deviasi Pucuk'}) [Abaikan RSI 1m]`
       : isAntiMartingaleLong
-        ? `🚀 Anti-Martingale Pyramiding LONG (+${surgePct}% dlm ${lookbackSeconds}s)`
+        ? `🚀 Anti-Martingale Pyramiding LONG (+${surgePct}% dlm ${lookbackSeconds}s | Min ${amSpike.threshold}% ${amSpike.periodName} WIB)`
         : `🚨 Wick Spike Lonjakan +${surgePct}% (${lookbackSeconds}s)`;
 
     const totalPlannedLayers = layers.length;
@@ -2014,6 +2041,10 @@ export class WickSniperEngine {
         strategy: strategyType,
         isExhaustion,
         exhaustionDetail,
+        spikeMinPercent: isAntiMartingaleLong ? amSpike.threshold : this.config.scanner?.spikeMinPercent,
+        dynamicWeekendSpikeEnabled: isAntiMartingaleLong ? (this.config.scanner?.dynamicWeekendSpikeEnabled !== false) : undefined,
+        dynamicSpikePeriod: isAntiMartingaleLong ? amSpike.periodName : undefined,
+        dynamicSpikeDayWib: isAntiMartingaleLong ? amSpike.wibDayName : undefined,
         entryReason,
         signalReason: entryReason,
         hardSlPrice: initialHardSl,
@@ -3891,6 +3922,45 @@ export class WickSniperEngine {
     return this.antiMartingaleLadderState;
   }
 
+  /**
+   * Menghitung ambang batas lonjakan spike dinamis untuk Anti-Martingale (WIB / Asia/Jakarta UTC+7)
+   * - Weekend (Sabtu 00:00 s/d Minggu 23:59 WIB): default 2.5%
+   * - Weekday (Senin 00:00 s/d Jumat 23:59 WIB): default 2.3%
+   */
+  public getAntiMartingaleSpikeThreshold(ts: number = Date.now()): {
+    threshold: number;
+    isWeekend: boolean;
+    periodName: 'Weekend' | 'Weekday';
+    isDynamic: boolean;
+    wibDayName: string;
+  } {
+    const scannerCfg = this.config.scanner;
+    const isDynamic = scannerCfg.dynamicWeekendSpikeEnabled !== false;
+    if (!isDynamic) {
+      return {
+        threshold: scannerCfg.spikeMinPercent ?? 2.0,
+        isWeekend: false,
+        periodName: 'Weekday',
+        isDynamic: false,
+        wibDayName: '',
+      };
+    }
+    const wibDate = new Date(ts + 7 * 3600 * 1000);
+    const day = wibDate.getUTCDay(); // 0 = Minggu, 6 = Sabtu
+    const isWeekend = day === 0 || day === 6;
+    const days = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+    const threshold = isWeekend
+      ? (scannerCfg.weekendSpikeMinPercent ?? 2.5)
+      : (scannerCfg.weekdaySpikeMinPercent ?? 2.3);
+    return {
+      threshold,
+      isWeekend,
+      periodName: isWeekend ? 'Weekend' : 'Weekday',
+      isDynamic: true,
+      wibDayName: days[day] || '',
+    };
+  }
+
   public isAntiMartingaleLadderActive(): boolean {
     if (!this.config.exit?.antiMartingaleAutoLadderEnabled) return false;
     return this.antiMartingaleLadderState;
@@ -5006,6 +5076,8 @@ export class WickSniperEngine {
   }
 
   public captureParamsSnapshot(): Record<string, any> {
+    const isAntiM = this.config.triggerStrategy === 'WICK_SNIPER_ANTI_MARTINGALE';
+    const amSpike = isAntiM ? this.getAntiMartingaleSpikeThreshold() : undefined;
     return {
       // Grid & Martingale
       marginPerLayerUsdt: this.config.grid?.marginPerLayerUsdt,
@@ -5088,7 +5160,10 @@ export class WickSniperEngine {
       momentumLongTrailingCallbackPct: this.config.momentumLong?.trailingCallbackPct,
       momentumLongMaxHoldMinutes: this.config.momentumLong?.maxHoldMinutes,
       momentumLongCooldownMinutes: this.config.momentumLong?.cooldownMinutes,
-      spikeMinPercent: this.config.scanner?.spikeMinPercent,
+      spikeMinPercent: isAntiM ? (amSpike?.threshold ?? this.config.scanner?.spikeMinPercent) : this.config.scanner?.spikeMinPercent,
+      dynamicWeekendSpikeEnabled: isAntiM ? (this.config.scanner?.dynamicWeekendSpikeEnabled !== false) : (this.config.scanner?.dynamicWeekendSpikeEnabled ?? true),
+      dynamicSpikePeriod: isAntiM ? amSpike?.periodName : undefined,
+      dynamicSpikeDayWib: isAntiM ? amSpike?.wibDayName : undefined,
       spikeLookbackSeconds: this.config.scanner?.spikeLookbackSeconds,
       volumeSpikeMultiplier: this.config.scanner?.volumeSpikeMultiplier,
       min24hVolumeUsdt: this.config.scanner?.min24hVolumeUsdt,
@@ -6796,6 +6871,10 @@ export class WickSniperEngine {
       });
       this.persistState();
       logger.log('INFO', `🌅 [RESET HARIAN 00:00 WIB] Pergantian hari (${oldDate} ➔ ${todayWib} WIB). Metrik & lonjakan harian telah direset.`);
+      if (this.config.triggerStrategy === 'WICK_SNIPER_ANTI_MARTINGALE') {
+        const amSpike = this.getAntiMartingaleSpikeThreshold();
+        logger.log('INFO', `🚀 [ANTI-MARTINGALE SPIKE WIB] Ambang batas spike aktif: ${amSpike.threshold}% (${amSpike.periodName} - ${amSpike.wibDayName} WIB).`);
+      }
       this.broadcastStatus();
     }
   }
@@ -7075,6 +7154,13 @@ export class WickSniperEngine {
         lowThreshold: this.config.exit?.antiMartingaleLadderWrLow ?? 52,
         highThreshold: this.config.exit?.antiMartingaleLadderWrHigh ?? 60,
         hysteresisBuffer: 8,
+      },
+      antiMartingaleSpikeStatus: {
+        enabled: this.config.scanner?.dynamicWeekendSpikeEnabled !== false,
+        currentThreshold: this.getAntiMartingaleSpikeThreshold().threshold,
+        periodName: this.getAntiMartingaleSpikeThreshold().periodName,
+        isWeekend: this.getAntiMartingaleSpikeThreshold().isWeekend,
+        wibDayName: this.getAntiMartingaleSpikeThreshold().wibDayName,
       },
       macroCooldown: this.getMacroCutLossCooldownStatus(),
     };

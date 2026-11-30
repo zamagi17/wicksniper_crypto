@@ -219,7 +219,9 @@ export class EngineManager {
         winRate,
         activePositionsCount,
         keyParams: {
-          spikeMinPercent: cfg?.scanner?.spikeMinPercent ?? 2.0,
+          spikeMinPercent: cfg?.triggerStrategy === 'WICK_SNIPER_ANTI_MARTINGALE' && userEngine
+            ? userEngine.getAntiMartingaleSpikeThreshold().threshold
+            : (cfg?.scanner?.spikeMinPercent ?? 2.0),
           takeProfitPct: cfg?.exit?.takeProfitPct ?? 1.5,
           stopLossPct: cfg?.exit?.hardStopLossPct ?? 3.0,
           leverage: cfg?.leverage ?? 5,

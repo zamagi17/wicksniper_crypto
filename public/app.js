@@ -1431,6 +1431,33 @@ function renderStatus(status) {
     }
   }
 
+  const headerSpikeTag = document.getElementById('am-spike-threshold-header-tag');
+  if (headerSpikeTag) {
+    const isAmStrat = (currentConfig?.triggerStrategy === 'WICK_SNIPER_ANTI_MARTINGALE');
+    if (isAmStrat && status.antiMartingaleSpikeStatus) {
+      const sp = status.antiMartingaleSpikeStatus;
+      headerSpikeTag.style.display = 'inline-block';
+      if (!sp.enabled) {
+        headerSpikeTag.innerHTML = `⚡ Spike: ≥${sp.currentThreshold}% (Manual)`;
+        headerSpikeTag.style.background = 'rgba(148, 163, 184, 0.12)';
+        headerSpikeTag.style.color = '#94a3b8';
+        headerSpikeTag.style.border = '1px solid rgba(148, 163, 184, 0.3)';
+        headerSpikeTag.title = 'Dynamic Weekend Spike OFF - menggunakan threshold manual config';
+      } else {
+        const periodColor = sp.isWeekend ? '#ffd60a' : '#2ed573';
+        const periodBg = sp.isWeekend ? 'rgba(255, 214, 10, 0.12)' : 'rgba(46, 213, 115, 0.12)';
+        const periodBorder = sp.isWeekend ? 'rgba(255, 214, 10, 0.35)' : 'rgba(46, 213, 115, 0.35)';
+        headerSpikeTag.innerHTML = `⚡ Spike: ≥+${sp.currentThreshold}% (${sp.periodName} WIB)`;
+        headerSpikeTag.style.background = periodBg;
+        headerSpikeTag.style.color = periodColor;
+        headerSpikeTag.style.border = `1px solid ${periodBorder}`;
+        headerSpikeTag.title = `Ambang batas lonjakan spike dinamis aktif: +${sp.currentThreshold}% (${sp.periodName} - ${sp.wibDayName} WIB)`;
+      }
+    } else {
+      headerSpikeTag.style.display = 'none';
+    }
+  }
+
   // 5. Render Pending Signals (2-Stage Execution) & Active Positions
   renderPendingSignals(status.pendingSignals || []);
   renderActivePositions(status.activePositions || []);
@@ -2194,6 +2221,7 @@ function renderActivePositions(positions) {
               ${pos.marketSnapshot?.vol24hUsdt ? `<span class="badge-vol24h" style="font-size: 10px;" title="Volume 24 Jam (Turnover USDT)">🌐 Vol 24h: <b>$${formatShortUsdt(pos.marketSnapshot.vol24hUsdt)}</b></span>` : ''}
               ${pos.marketSnapshot?.rsi1m !== undefined ? `<span class="badge-rsi ${pos.marketSnapshot.rsi1m >= 80 ? 'rsi-hot' : pos.marketSnapshot.rsi1m >= 70 ? 'rsi-warm' : ''}" style="font-size: 10px;" title="${isExhaustion ? 'RSI 1m saat Entry (Diabaikan oleh Exhaustion Sniper)' : 'RSI 1m saat Entry'}">📊 RSI ${Number(pos.marketSnapshot.rsi1m).toFixed(1)}${isExhaustion ? ' (Bypassed)' : ''}</span>` : ''}
               ${tpStatusBadge}
+              ${isAntiMartingale && pos.paramsSnapshot?.spikeMinPercent ? `<span class="badge-tag" style="background: rgba(46, 213, 115, 0.12); border: 1px solid rgba(46, 213, 115, 0.35); color: #2ed573; font-size: 10px; font-weight: 600;" title="Threshold Spike saat Entry: ${pos.paramsSnapshot.spikeMinPercent}% (${pos.paramsSnapshot.dynamicSpikePeriod || 'WIB'})">⚡ Spike: ≥+${pos.paramsSnapshot.spikeMinPercent}%${pos.paramsSnapshot.dynamicSpikePeriod ? ` (${pos.paramsSnapshot.dynamicSpikePeriod})` : ''}</span>` : ''}
               ${isSmartTraderDriven ? smartTraderTag + smFlowBadgeHtml + modalPausTag + whaleHealthTag : smFlowBadgeHtml + modalPausTag + whaleHealthTag + smartTraderTag}
               ${chg24hTag}
               ${btcTag}
@@ -5400,6 +5428,15 @@ function populateSettingsForm(cfg) {
   setVal('cfg-tp3-pct', cfg.exit?.takeProfit3Pct ?? 4.5);
   if (typeof updateLadderStepsDescription === 'function') updateLadderStepsDescription();
 
+  // Dynamic Spike Threshold Anti-Martingale (WIB / UTC+7)
+  const amDynSpikeCb = document.getElementById('cfg-am-dynamic-spike-enabled');
+  if (amDynSpikeCb) {
+    amDynSpikeCb.checked = cfg.scanner?.dynamicWeekendSpikeEnabled !== false;
+    if (typeof toggleAmDynamicSpikeInput === 'function') toggleAmDynamicSpikeInput();
+  }
+  setVal('cfg-am-spike-weekend', cfg.scanner?.weekendSpikeMinPercent ?? 2.5);
+  setVal('cfg-am-spike-weekday', cfg.scanner?.weekdaySpikeMinPercent ?? 2.3);
+
   // Auto-Ladder Anti-Martingale (Regime Switching WR 20 Trade)
   const amAutoLadderCb = document.getElementById('cfg-am-auto-ladder-enabled');
   if (amAutoLadderCb) {
@@ -5777,6 +5814,9 @@ function getSettingsFormData() {
     scanner: {
       ...(currentConfig?.scanner || {}),
       spikeMinPercent: parseFloat(getVal('cfg-spike-pct', '2.0')) || 2.0,
+      dynamicWeekendSpikeEnabled: !!document.getElementById('cfg-am-dynamic-spike-enabled')?.checked,
+      weekendSpikeMinPercent: parseFloat(getVal('cfg-am-spike-weekend', '2.5')) || 2.5,
+      weekdaySpikeMinPercent: parseFloat(getVal('cfg-am-spike-weekday', '2.3')) || 2.3,
       min24hVolumeUsdt: parseFloat(getVal('cfg-min-24h-vol', '1500000')) || 0,
       max24hVolumeUsdt: parseFloat(getVal('cfg-max-24h-vol', '300000000')) || 0,
       maxSpreadPct: parseFloat(getVal('cfg-max-spread', '0.25')) || 0,
@@ -6387,6 +6427,15 @@ function toggleLadderExitInput() {
   }
 }
 window.toggleLadderExitInput = toggleLadderExitInput;
+
+function toggleAmDynamicSpikeInput() {
+  const checkbox = document.getElementById('cfg-am-dynamic-spike-enabled');
+  const group = document.getElementById('am-dynamic-spike-params-group');
+  if (group) {
+    group.style.display = checkbox && checkbox.checked ? 'flex' : 'none';
+  }
+}
+window.toggleAmDynamicSpikeInput = toggleAmDynamicSpikeInput;
 
 function toggleAmAutoLadderInput() {
   const checkbox = document.getElementById('cfg-am-auto-ladder-enabled');
