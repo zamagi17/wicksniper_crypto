@@ -1458,6 +1458,38 @@ function renderStatus(status) {
     }
   }
 
+  // 4c. Render Anti-Martingale Dynamic Spike Live Status
+  const amSpikeBannerPill = document.getElementById('am-dynamic-spike-banner-pill');
+  const amSpikeStatusBadge = document.getElementById('am-dynamic-spike-status-badge');
+  if (status.antiMartingaleSpikeStatus) {
+    const sp = status.antiMartingaleSpikeStatus;
+    const periodColor = !sp.enabled ? '#94a3b8' : (sp.isWeekend ? '#ffd60a' : '#2ed573');
+    const periodBg = !sp.enabled ? 'rgba(148, 163, 184, 0.12)' : (sp.isWeekend ? 'rgba(255, 214, 10, 0.12)' : 'rgba(46, 213, 115, 0.12)');
+    const periodBorder = !sp.enabled ? '1px solid rgba(148, 163, 184, 0.3)' : (sp.isWeekend ? '1px solid rgba(255, 214, 10, 0.35)' : '1px solid rgba(46, 213, 115, 0.35)');
+
+    if (amSpikeBannerPill) {
+      if (!sp.enabled) {
+        amSpikeBannerPill.innerHTML = `⚡ Dynamic Spike: Standby (Manual ≥+${sp.currentThreshold}%)`;
+      } else {
+        amSpikeBannerPill.innerHTML = `⚡ <b>Dynamic Spike: ≥+${sp.currentThreshold}%</b> (${sp.periodName} - ${sp.wibDayName} WIB)`;
+      }
+      amSpikeBannerPill.style.background = periodBg;
+      amSpikeBannerPill.style.color = periodColor;
+      amSpikeBannerPill.style.border = periodBorder;
+    }
+
+    if (amSpikeStatusBadge) {
+      if (!sp.enabled) {
+        amSpikeStatusBadge.innerHTML = `Manual (≥+${sp.currentThreshold}%)`;
+      } else {
+        amSpikeStatusBadge.innerHTML = `Aktif: ≥+${sp.currentThreshold}% (${sp.periodName} WIB)`;
+      }
+      amSpikeStatusBadge.style.background = periodBg;
+      amSpikeStatusBadge.style.color = periodColor;
+      amSpikeStatusBadge.style.border = periodBorder;
+    }
+  }
+
   // 5. Render Pending Signals (2-Stage Execution) & Active Positions
   renderPendingSignals(status.pendingSignals || []);
   renderActivePositions(status.activePositions || []);
