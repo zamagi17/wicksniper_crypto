@@ -41,6 +41,10 @@ export interface BotConfig {
     minRsiCooldownMinutes?: number;
     maxRsi1m?: number;
     maxRsiCooldownMinutes?: number;
+    smartTraderFilterEnabled?: boolean;
+    smartTraderMinLongPct?: number;
+    smartTraderBlockIfUnavailable?: boolean;
+    smartTraderCooldownMinutes?: number;
     minVolRatio?: number;
     minVolRatioCooldownMinutes?: number;
     maxVolRatio?: number;

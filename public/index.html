@@ -1878,6 +1878,35 @@
             </div>
           </div>
 
+          <!-- HARD FILTER SMART TRADER FLOW (ANTI-MARTINGALE LONG) -->
+          <div class="form-row" style="background: rgba(46, 213, 115, 0.05); border: 1px dashed rgba(46, 213, 115, 0.35); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 16px;">
+            <div class="form-group" style="grid-column: span 2; margin-bottom: 8px;">
+              <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; color: #2ed573;">
+                <input type="checkbox" id="cfg-am-smart-trader-filter-enabled" onchange="toggleAmSmartTraderFilter()" style="width: 16px; height: 16px; accent-color: #2ed573;" checked>
+                🧠 Hard Filter Smart Trader Flow (Khusus Anti-Martingale LONG) <span class="badge-tag badge-wick-only">🚀 Anti-Martingale</span>
+              </label>
+              <small class="form-hint">Hanya izinkan entry LONG jika aliran Smart Trader searah sebelum Layer 0 dieksekusi (memblokir sinyal berbalik arah / SHORT).</small>
+            </div>
+            <div id="cfg-am-smart-trader-params" style="grid-column: span 2; display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start;">
+              <div class="form-group" style="flex: 1; min-width: 150px;">
+                <label>Min Smart Trader Long (%)</label>
+                <input type="number" id="cfg-am-smart-trader-min-long-pct" min="1" max="100" step="1" class="form-control" placeholder="55" value="55">
+                <small class="form-hint">Minimal rasio Long (Default: 55%)</small>
+              </div>
+              <div class="form-group" style="flex: 1; min-width: 150px;">
+                <label>Cooldown Ditolak (Menit)</label>
+                <input type="number" id="cfg-am-smart-trader-cooldown" min="1" max="1440" step="1" class="form-control" placeholder="5" value="5">
+                <small class="form-hint">Jeda koin jika diblokir filter (Default: 5m)</small>
+              </div>
+              <div class="form-group" style="flex: 1.4; min-width: 220px; display: flex; align-items: center; padding-top: 22px;">
+                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; color: #cbd5e1;">
+                  <input type="checkbox" id="cfg-am-smart-trader-block-unavailable" style="width: 16px; height: 16px; accent-color: #2ed573;" checked>
+                  <span>Blokir entry jika data Smart Trader tidak tersedia/null</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <!-- TRAILING SL WICK -->
           <div class="form-row" style="background: rgba(255, 150, 0, 0.03); border: 1px dashed rgba(255, 150, 0, 0.25); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 16px;">
             <div class="form-group" style="grid-column: span 2; margin-bottom: 8px;">

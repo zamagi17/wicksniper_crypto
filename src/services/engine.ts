@@ -379,6 +379,10 @@ export class WickSniperEngine {
         minRsiCooldownMinutes: 10,
         maxRsi1m: 0,
         maxRsiCooldownMinutes: 10,
+        smartTraderFilterEnabled: true,
+        smartTraderMinLongPct: 55,
+        smartTraderBlockIfUnavailable: true,
+        smartTraderCooldownMinutes: 5,
         minVolRatio: 0,
         minVolRatioCooldownMinutes: 5,
         maxVolRatio: 20,
@@ -1279,16 +1283,35 @@ export class WickSniperEngine {
         }
       }
 
-      // Fetch indikator pasar (RSI 1m, Volume 1m, Funding Rate, OI) untuk evaluasi LONG & SHORT
+      // Fetch indikator pasar (RSI 1m, Volume 1m, Funding Rate, OI) & Smart Trader Flow secara PARALEL (nol latency tambahan)
       let indicators: any = null;
+      const smartTraderFilterOn = isAntiMartingaleLong && (this.config.scanner?.smartTraderFilterEnabled !== false);
+      const smartTraderMinLongPct = this.config.scanner?.smartTraderMinLongPct ?? 55;
+      const smartTraderBlockIfUnavailable = this.config.scanner?.smartTraderBlockIfUnavailable !== false;
+      const smartTraderCooldownMinutes = this.config.scanner?.smartTraderCooldownMinutes ?? 5;
+      const smPeriod = this.config.smartMoney?.period || '5m';
+      let preEntrySmFlowStatus: SmartMoneyFlowStatus | null = null;
       try {
-        indicators = await this.fetchMarketIndicators(symbol, alert.currentPrice);
+        const [indRes, fastSmRes] = await Promise.all([
+          this.fetchMarketIndicators(symbol, alert.currentPrice).catch((e: any) => {
+            logger.log('INFO', `[INDICATOR CHECK] Lewati cek indikator cepat ${symbol}: ${e.message}`);
+            return null;
+          }),
+          isAntiMartingaleLong
+            ? binanceFutures.getFastSmartTraderMetrics(symbol, smPeriod).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        indicators = indRes;
+        if (fastSmRes) {
+          preEntrySmFlowStatus = this.buildPreEntrySmartMoneyFlowStatus(fastSmRes, smartTraderMinLongPct, alert.currentPrice);
+        }
       } catch (e: any) {
         logger.log('INFO', `[INDICATOR CHECK] Lewati cek indikator cepat ${symbol}: ${e.message}`);
       }
 
       alert.paramsSnapshot = {
         ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
+        ...(preEntrySmFlowStatus ? { smartMoneyFlowStatus: preEntrySmFlowStatus } : {}),
         marketSnapshot: {
           rsi1m: indicators?.rsi1m,
           volRatio: indicators?.volRatio,
@@ -1528,6 +1551,48 @@ export class WickSniperEngine {
           if (shouldCheckRsi) {
             const reason = `Gagal verifikasi RSI 1m: ${e.message}. Menghindari blind entry.`;
             this.scanner.setCooldown(symbol, 3);
+            this.recordSkippedSpike(alert, reason, simulationSide);
+            return;
+          }
+        }
+      }
+
+      // Hard Filter Smart Trader Flow (Pre-Entry Gate khusus WICK_SNIPER_ANTI_MARTINGALE LONG sebelum Layer 0)
+      if (isAntiMartingaleLong && smartTraderFilterOn) {
+        if (!preEntrySmFlowStatus) {
+          if (smartTraderBlockIfUnavailable) {
+            const reason = `Smart Trader Flow tidak tersedia / gagal diambil (Blokir Keamanan Aktif)`;
+            this.scanner.setCooldown(symbol, smartTraderCooldownMinutes);
+            logger.log(
+              'WARN',
+              `⛔ [${symbol}] Skip LONG: Data Smart Trader tidak tersedia/gagal fetch dari Binance (cooldown ${smartTraderCooldownMinutes}m).`,
+              symbol
+            );
+            this.recordSkippedSpike(alert, reason, simulationSide);
+            return;
+          }
+        } else {
+          const stLongPct = (preEntrySmFlowStatus.smartTraderLongRatio ?? 0) * 100;
+          const stShortPct = (preEntrySmFlowStatus.smartTraderShortRatio ?? 0) * 100;
+          if (preEntrySmFlowStatus.reversalDetected === true) {
+            const reason = `Smart Trader berbalik arah SHORT (${stShortPct.toFixed(0)}% S / ${stLongPct.toFixed(0)}% L)`;
+            this.scanner.setCooldown(symbol, smartTraderCooldownMinutes);
+            logger.log(
+              'WARN',
+              `⛔ [${symbol}] Skip LONG: Smart Trader berbalik arah ke SHORT (${stShortPct.toFixed(0)}% S / ${stLongPct.toFixed(0)}% L, cooldown ${smartTraderCooldownMinutes}m).`,
+              symbol
+            );
+            this.recordSkippedSpike(alert, reason, simulationSide);
+            return;
+          }
+          if (stLongPct < smartTraderMinLongPct) {
+            const reason = `Smart Trader tidak searah (Long: ${stLongPct.toFixed(0)}% < Min ${smartTraderMinLongPct}%)`;
+            this.scanner.setCooldown(symbol, smartTraderCooldownMinutes);
+            logger.log(
+              'WARN',
+              `⛔ [${symbol}] Skip LONG: Smart Trader tidak searah (Long: ${stLongPct.toFixed(0)}% < Min ${smartTraderMinLongPct}%, cooldown ${smartTraderCooldownMinutes}m).`,
+              symbol
+            );
             this.recordSkippedSpike(alert, reason, simulationSide);
             return;
           }
@@ -2047,9 +2112,11 @@ export class WickSniperEngine {
       entryTrend: gridBtcSnap?.trend || 'SIDEWAYS',
       entryBtcPrice: gridBtcSnap?.btcPrice,
       btcTrendStatus: gridBtcSnap,
+      smartMoneyFlowStatus: alert?.paramsSnapshot?.smartMoneyFlowStatus,
       priceChange24hPct: initial24hChange,
       paramsSnapshot: {
         ...this.captureParamsSnapshot(),
+        ...(alert?.paramsSnapshot?.smartMoneyFlowStatus ? { smartMoneyFlowStatus: alert.paramsSnapshot.smartMoneyFlowStatus } : {}),
         strategy: strategyType,
         isExhaustion,
         exhaustionDetail,
@@ -5197,6 +5264,10 @@ export class WickSniperEngine {
       minRsiCooldownMinutes: this.config.scanner?.minRsiCooldownMinutes,
       maxRsi1m: this.config.scanner?.maxRsi1m,
       maxRsiCooldownMinutes: this.config.scanner?.maxRsiCooldownMinutes,
+      smartTraderFilterEnabled: this.config.scanner?.smartTraderFilterEnabled !== false,
+      smartTraderMinLongPct: this.config.scanner?.smartTraderMinLongPct ?? 55,
+      smartTraderBlockIfUnavailable: this.config.scanner?.smartTraderBlockIfUnavailable !== false,
+      smartTraderCooldownMinutes: this.config.scanner?.smartTraderCooldownMinutes ?? 5,
       minVolRatio: this.config.scanner?.minVolRatio,
       minVolRatioCooldownMinutes: this.config.scanner?.minVolRatioCooldownMinutes,
       maxVolRatio: this.config.scanner?.maxVolRatio,
@@ -8853,6 +8924,61 @@ export class WickSniperEngine {
     telegram.notifyNewOrder(initialPos, this.config.tradingMode, 0, 0, spacingPct, parseFloat(actualEffectiveTpPct), parseFloat(actualEffectiveSlPct));
 
     this.broadcastStatus();
+  }
+
+  /**
+   * Membangun objek SmartMoneyFlowStatus awal dari metrik pre-entry (untuk filter Anti-Martingale LONG & snapshot Layer 0)
+   */
+  private buildPreEntrySmartMoneyFlowStatus(
+    metrics: NonNullable<Awaited<ReturnType<typeof binanceFutures.getFastSmartTraderMetrics>>>,
+    minLongPct: number = 55,
+    livePrice?: number
+  ): SmartMoneyFlowStatus {
+    const stLong = metrics.smartTraderLongRatio;
+    const stShort = metrics.smartTraderShortRatio;
+    const stLongPct = stLong * 100;
+    const stShortPct = stShort * 100;
+    const stReversal = stShort >= 0.58;
+    const stAligned = stLongPct >= minLongPct && !stReversal;
+
+    let label = '';
+    if (stReversal) {
+      label = `⚠️ Smart Trader Berbalik: SHORT (${stShortPct.toFixed(0)}%) • Berlawanan`;
+    } else if (stAligned) {
+      label = `🧠 Smart Trader LONG (${stLongPct.toFixed(0)}%) • Searah`;
+    } else {
+      label = `⚖️ Smart Trader Lemah/Seimbang (${stLongPct.toFixed(0)}% L : ${stShortPct.toFixed(0)}% S)`;
+    }
+
+    const detail = `Smart Trader: ${stLongPct.toFixed(0)}% L / ${stShortPct.toFixed(0)}% S | Paus: ${(metrics.whaleLongRatio * 100).toFixed(0)}% L / ${(metrics.whaleShortRatio * 100).toFixed(0)}% S | Ritel: ${(metrics.retailLongRatio * 100).toFixed(0)}% L / ${(metrics.retailShortRatio * 100).toFixed(0)}% S`;
+
+    let whaleDistancePct: number | undefined;
+    if (metrics.whaleLongAvgEntry && metrics.whaleLongAvgEntry > 0 && livePrice && livePrice > 0) {
+      whaleDistancePct = ((livePrice - metrics.whaleLongAvgEntry) / metrics.whaleLongAvgEntry) * 100;
+    }
+
+    return {
+      whaleLongRatio: metrics.whaleLongRatio,
+      whaleShortRatio: metrics.whaleShortRatio,
+      whaleLongShortRatio: metrics.whaleLongShortRatio,
+      smartTraderLongRatio: stLong,
+      smartTraderShortRatio: stShort,
+      smartTraderAligned: stAligned,
+      retailLongRatio: metrics.retailLongRatio,
+      retailShortRatio: metrics.retailShortRatio,
+      whaleAvgEntry: metrics.whaleLongAvgEntry,
+      whaleDistancePct,
+      longWhalePositionsUsdt: metrics.longWhalePositionsUsdt,
+      shortWhalePositionsUsdt: metrics.shortWhalePositionsUsdt,
+      whaleWinratePct: metrics.longWhaleWinratePct,
+      whaleProfitWhales: metrics.longProfitWhales,
+      whaleTotalWhales: metrics.longWhales,
+      label,
+      detail,
+      aligned: stAligned,
+      reversalDetected: stReversal,
+      updatedAt: Date.now(),
+    };
   }
 
   /**

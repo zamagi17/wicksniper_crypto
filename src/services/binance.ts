@@ -1629,6 +1629,98 @@ export class BinanceFuturesClient {
   }
 
   private smartMoneyCache: Map<string, { timestamp: number; data: any }> = new Map();
+  private fastSmartTraderCache: Map<string, { timestamp: number; data: any }> = new Map();
+
+  /**
+   * Fetch ringan & cepat rasio Smart Trader (Top Trader Account Ratio) untuk pre-entry gate sinyal 20s.
+   * Memakai cache 30s (shared dengan smartMoneyCache) dan hanya memukul endpoint resmi /futures/data/* dengan timeout ketat 1200ms
+   * tanpa menunggu endpoint bapi whale overview yang lebih lambat.
+   * Mengembalikan null jika data Top Trader Account Ratio tidak tersedia (tidak memalsukan default 0.5).
+   */
+  public async getFastSmartTraderMetrics(symbol: string, period: string = '5m'): Promise<{
+    symbol: string;
+    whaleLongRatio: number;
+    whaleShortRatio: number;
+    whaleLongShortRatio: number;
+    smartTraderLongRatio: number;
+    smartTraderShortRatio: number;
+    smartTraderLongShortRatio: number;
+    retailLongRatio: number;
+    retailShortRatio: number;
+    whaleLongAvgEntry?: number;
+    longWhalePositionsUsdt?: number;
+    shortWhalePositionsUsdt?: number;
+    longWhales?: number;
+    longProfitWhales?: number;
+    longWhaleWinratePct?: number;
+    timestamp: number;
+  } | null> {
+    const cacheKey = `${symbol}_${period}`;
+    const now = Date.now();
+    const fullCached = this.smartMoneyCache.get(cacheKey);
+    if (fullCached && now - fullCached.timestamp < 30000 && fullCached.data?.smartTraderLongRatio !== undefined) {
+      return fullCached.data;
+    }
+    const fastCached = this.fastSmartTraderCache.get(cacheKey);
+    if (fastCached && now - fastCached.timestamp < 30000) {
+      return fastCached.data;
+    }
+
+    try {
+      const client = await this.getHttpClient();
+      const [topAccRes, posRes, globalRes] = await Promise.all([
+        client.get('/futures/data/topLongShortAccountRatio', {
+          params: { symbol, period, limit: 1 },
+          timeout: 1200,
+        }).catch(() => null),
+        client.get('/futures/data/topLongShortPositionRatio', {
+          params: { symbol, period, limit: 1 },
+          timeout: 1200,
+        }).catch(() => null),
+        client.get('/futures/data/globalLongShortAccountRatio', {
+          params: { symbol, period, limit: 1 },
+          timeout: 1200,
+        }).catch(() => null),
+      ]);
+
+      const topAccData = topAccRes?.data?.[0];
+      if (!topAccData || topAccData.longAccount === undefined) {
+        return null;
+      }
+
+      const smartTraderLongRatio = parseFloat(topAccData.longAccount);
+      const smartTraderShortRatio = parseFloat(topAccData.shortAccount ?? String(1 - smartTraderLongRatio));
+      if (!Number.isFinite(smartTraderLongRatio) || !Number.isFinite(smartTraderShortRatio)) {
+        return null;
+      }
+
+      const posData = posRes?.data?.[0];
+      const whaleLongRatio = posData ? parseFloat(posData.longAccount || '0.5') : 0.5;
+      const whaleShortRatio = posData ? parseFloat(posData.shortAccount || '0.5') : 0.5;
+      const whaleLongShortRatio = posData ? parseFloat(posData.longShortRatio || '1') : 1;
+
+      const globalData = globalRes?.data?.[0];
+      const retailLongRatio = globalData ? parseFloat(globalData.longAccount || '0.5') : 0.5;
+      const retailShortRatio = globalData ? parseFloat(globalData.shortAccount || '0.5') : 0.5;
+
+      const result = {
+        symbol,
+        whaleLongRatio,
+        whaleShortRatio,
+        whaleLongShortRatio,
+        smartTraderLongRatio,
+        smartTraderShortRatio,
+        smartTraderLongShortRatio: parseFloat(topAccData.longShortRatio || '1.0'),
+        retailLongRatio,
+        retailShortRatio,
+        timestamp: topAccData.timestamp || now,
+      };
+      this.fastSmartTraderCache.set(cacheKey, { timestamp: now, data: result });
+      return result;
+    } catch {
+      return null;
+    }
+  }
 
   public async getSmartMoneyMetrics(symbol: string, period: string = '5m'): Promise<{
     symbol: string;

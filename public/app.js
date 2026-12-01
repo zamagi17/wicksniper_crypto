@@ -2719,6 +2719,10 @@ function openRadarSpikeDetail(spikeId) {
     maxSpreadPct: 'Spread maksimum (%)',
     minRsi1m: 'RSI minimum 1m',
     maxRsi1m: 'RSI maksimum 1m',
+    smartTraderFilterEnabled: 'Hard Filter Smart Trader Flow',
+    smartTraderMinLongPct: 'Min Smart Trader Long (%)',
+    smartTraderBlockIfUnavailable: 'Blokir jika Smart Trader N/A',
+    smartTraderCooldownMinutes: 'Cooldown Smart Trader (Menit)',
     maxVolRatio: 'Rasio volume maksimum',
     emaTrendFilterEnabled: 'Filter tren EMA',
     tradeQualityScoringEnabled: 'Skor kualitas trade',
@@ -4148,6 +4152,10 @@ function openTradeDetailModal(tradeId, tradeIndex) {
       ${renderCompareRow('Cooldown RSI Rendah', snap.minRsiCooldownMinutes, currScanner.minRsiCooldownMinutes, ' Menit')}
       ${renderCompareRow('Batas Max RSI 1m (Anti-Pucuk)', snap.maxRsi1m, currScanner.maxRsi1m, '', (v) => v ? `≤ ${v}` : 'Nonaktif')}
       ${renderCompareRow('Cooldown RSI Tinggi', snap.maxRsiCooldownMinutes, currScanner.maxRsiCooldownMinutes, ' Menit')}
+      ${renderCompareRow('Hard Filter Smart Trader (AM LONG)', snap.smartTraderFilterEnabled, currScanner.smartTraderFilterEnabled !== false)}
+      ${renderCompareRow('Min Smart Trader Long', snap.smartTraderMinLongPct, currScanner.smartTraderMinLongPct ?? 55, '%')}
+      ${renderCompareRow('Blokir jika Smart Trader N/A', snap.smartTraderBlockIfUnavailable, currScanner.smartTraderBlockIfUnavailable !== false)}
+      ${renderCompareRow('Cooldown Smart Trader', snap.smartTraderCooldownMinutes, currScanner.smartTraderCooldownMinutes ?? 5, ' Menit')}
       ${renderCompareRow('Minimal Rasio Volume 1m', snap.minVolRatio, currScanner.minVolRatio, 'x', (v) => v ? `≥ ${v}x` : 'Nonaktif')}
       ${renderCompareRow('Cooldown Volume Tipis', snap.minVolRatioCooldownMinutes, currScanner.minVolRatioCooldownMinutes, ' Menit')}
       ${renderCompareRow('Maksimal Rasio Volume Breakout', snap.maxVolRatio, currScanner.maxVolRatio, 'x', (v) => v ? `≤ ${v}x` : 'Nonaktif')}
@@ -4906,6 +4914,13 @@ function applySnapshotParamsToConfig() {
   setVal('cfg-min-rsi-cooldown', snap.minRsiCooldownMinutes ?? '');
   setVal('cfg-max-rsi', snap.maxRsi1m > 0 ? snap.maxRsi1m : '');
   setVal('cfg-max-rsi-cooldown', snap.maxRsiCooldownMinutes ?? '');
+  if (snap.smartTraderFilterEnabled !== undefined) {
+    setChecked('cfg-am-smart-trader-filter-enabled', snap.smartTraderFilterEnabled);
+    if (typeof toggleAmSmartTraderFilter === 'function') toggleAmSmartTraderFilter();
+  }
+  if (snap.smartTraderMinLongPct !== undefined) setVal('cfg-am-smart-trader-min-long-pct', snap.smartTraderMinLongPct);
+  if (snap.smartTraderBlockIfUnavailable !== undefined) setChecked('cfg-am-smart-trader-block-unavailable', snap.smartTraderBlockIfUnavailable);
+  if (snap.smartTraderCooldownMinutes !== undefined) setVal('cfg-am-smart-trader-cooldown', snap.smartTraderCooldownMinutes);
   setVal('cfg-min-vol-ratio', snap.minVolRatio ?? '');
   setVal('cfg-min-vol-ratio-cooldown', snap.minVolRatioCooldownMinutes ?? '');
   setVal('cfg-max-vol-ratio', snap.maxVolRatio ?? '');
@@ -5463,6 +5478,15 @@ function populateSettingsForm(cfg) {
   setVal('cfg-min-rsi-cooldown', cfg.scanner?.minRsiCooldownMinutes ?? 10);
   setVal('cfg-max-rsi', cfg.scanner?.maxRsi1m > 0 ? cfg.scanner.maxRsi1m : '');
   setVal('cfg-max-rsi-cooldown', cfg.scanner?.maxRsiCooldownMinutes ?? 10);
+  const amStFilterCb = document.getElementById('cfg-am-smart-trader-filter-enabled');
+  if (amStFilterCb) {
+    amStFilterCb.checked = cfg.scanner?.smartTraderFilterEnabled !== false;
+    if (typeof toggleAmSmartTraderFilter === 'function') toggleAmSmartTraderFilter();
+  }
+  setVal('cfg-am-smart-trader-min-long-pct', cfg.scanner?.smartTraderMinLongPct ?? 55);
+  const amStBlockCb = document.getElementById('cfg-am-smart-trader-block-unavailable');
+  if (amStBlockCb) amStBlockCb.checked = cfg.scanner?.smartTraderBlockIfUnavailable !== false;
+  setVal('cfg-am-smart-trader-cooldown', cfg.scanner?.smartTraderCooldownMinutes ?? 5);
   setVal('cfg-min-vol-ratio', cfg.scanner?.minVolRatio ?? 1.0);
   setVal('cfg-min-vol-ratio-cooldown', cfg.scanner?.minVolRatioCooldownMinutes ?? 5);
   setVal('cfg-max-vol-ratio', cfg.scanner?.maxVolRatio ?? 20.0);
@@ -5909,6 +5933,10 @@ function getSettingsFormData() {
       minRsiCooldownMinutes: parseInt(getVal('cfg-min-rsi-cooldown', '10'), 10) || 10,
       maxRsi1m: parseFloat(getVal('cfg-max-rsi', '0')) || 0,
       maxRsiCooldownMinutes: parseInt(getVal('cfg-max-rsi-cooldown', '10'), 10) || 10,
+      smartTraderFilterEnabled: document.getElementById('cfg-am-smart-trader-filter-enabled') ? !!document.getElementById('cfg-am-smart-trader-filter-enabled').checked : true,
+      smartTraderMinLongPct: parseFloat(getVal('cfg-am-smart-trader-min-long-pct', '55')) || 55,
+      smartTraderBlockIfUnavailable: document.getElementById('cfg-am-smart-trader-block-unavailable') ? !!document.getElementById('cfg-am-smart-trader-block-unavailable').checked : true,
+      smartTraderCooldownMinutes: parseInt(getVal('cfg-am-smart-trader-cooldown', '5'), 10) || 5,
       minVolRatio: parseFloat(getVal('cfg-min-vol-ratio', '1.0')) || 0,
       minVolRatioCooldownMinutes: parseInt(getVal('cfg-min-vol-ratio-cooldown', '5'), 10) || 5,
       maxVolRatio: parseFloat(getVal('cfg-max-vol-ratio', '20.0')) || 0,
@@ -6585,6 +6613,15 @@ function toggleTradeGapInput() {
   }
 }
 window.toggleTradeGapInput = toggleTradeGapInput;
+
+function toggleAmSmartTraderFilter() {
+  const checkbox = document.getElementById('cfg-am-smart-trader-filter-enabled');
+  const group = document.getElementById('cfg-am-smart-trader-params');
+  if (group) {
+    group.style.display = checkbox && checkbox.checked ? 'flex' : 'none';
+  }
+}
+window.toggleAmSmartTraderFilter = toggleAmSmartTraderFilter;
 
 function toggleMaxVolRatioInput() {
   const checkbox = document.getElementById('cfg-max-vol-ratio-enabled');
