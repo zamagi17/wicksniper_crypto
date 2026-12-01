@@ -297,21 +297,27 @@ export interface SmartMoneyConfig {
   lowVolumeTpMultiplier?: number;     // Pengali jarak TP untuk koin bervolume rendah (default: 1.0x)
 }
 
-export interface BtcTrendStatus {
+export interface BtcTrendSnapshot {
   btcPrice: number;
   ema: number;
   trend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
   priorTrend?: 'BULLISH' | 'BEARISH' | 'NONE';
+  changePct?: number;
+  diffUsdt?: number;
+  diffPct?: number;
+  timeframe?: string;
+  period?: number;
+  isFlashDump?: boolean;
+  isFlashSurge?: boolean;
+}
+
+export interface BtcTrendStatus extends BtcTrendSnapshot {
   changePct: number;
   isFlashDump: boolean;
   isFlashSurge: boolean;
   canLong: boolean;
   canShort: boolean;
   reason: string;
-  timeframe?: string;
-  period?: number;
-  diffUsdt?: number;
-  diffPct?: number;
   deadbandPct?: number;
   inheritSidewaysTrend?: boolean;
   updatedAt?: number;
@@ -366,13 +372,7 @@ export interface SmartMoneySignal {
   smartTraderAligned?: boolean;
   atr?: number;
   atrPct?: number;
-  btcTrendStatus?: {
-    btcPrice: number;
-    ema: number;
-    trend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
-    priorTrend?: 'BULLISH' | 'BEARISH' | 'NONE';
-    changePct?: number;
-  };
+  btcTrendStatus?: BtcTrendSnapshot;
   rsi15m?: number;
   fundingRatePct?: number;
   vol24hUsdt?: number;
@@ -609,13 +609,7 @@ export interface ActivePosition {
   isAutoBepDone?: boolean;
   entryReason?: string;
   lastReversalNotifiedSide?: 'LONG' | 'SHORT';
-  btcTrendStatus?: {
-    btcPrice: number;
-    ema: number;
-    trend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
-    priorTrend?: 'BULLISH' | 'BEARISH' | 'NONE';
-    changePct?: number;
-  };
+  btcTrendStatus?: BtcTrendSnapshot;
   fundingRatePct?: number;
   rsi15m?: number;
   entryTrend?: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
@@ -759,13 +753,7 @@ export interface ClosedTrade {
   smartMoneyFlowStatus?: SmartMoneyFlowStatus;
   slDescription?: string;
   entryReason?: string;
-  btcTrendStatus?: {
-    btcPrice: number;
-    ema: number;
-    trend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
-    priorTrend?: 'BULLISH' | 'BEARISH' | 'NONE';
-    changePct?: number;
-  };
+  btcTrendStatus?: BtcTrendSnapshot;
   fundingRatePct?: number;
   rsi15m?: number;
   priceChange24hPct?: number; // Perubahan harga 24 jam saat entry (%)

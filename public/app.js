@@ -1528,6 +1528,17 @@ let lastBtcTrendTs = 0;
 let btcSyncCountdownInterval = null;
 let isBtcSyncing = false;
 
+function formatBtcCandleDelta(btc, withPrefix = true) {
+  if (!btc || btc.changePct === undefined || btc.changePct === null || Number.isNaN(Number(btc.changePct))) {
+    return '';
+  }
+  const c = Number(btc.changePct);
+  const sign = c >= 0 ? '+' : '';
+  const tf = btc.timeframe || '1h';
+  const flag = btc.isFlashDump ? ' ⚠️DUMP' : (btc.isFlashSurge ? ' 🚀SURGE' : '');
+  return withPrefix ? `1-Candle Δ (${tf}): ${sign}${c.toFixed(2)}%${flag}` : `${sign}${c.toFixed(2)}%${flag}`;
+}
+
 function renderBtcFilter(btc) {
   if (!btc || typeof btc !== 'object') return;
 
@@ -2119,7 +2130,11 @@ function renderActivePositions(positions) {
         const btcTrendBg = btc.trend === 'BULLISH' ? 'rgba(48, 209, 88, 0.12)' : btc.trend === 'BEARISH' ? 'rgba(255, 69, 58, 0.12)' : 'rgba(255, 214, 10, 0.12)';
         const btcTrendBorder = btc.trend === 'BULLISH' ? 'rgba(48, 209, 88, 0.35)' : btc.trend === 'BEARISH' ? 'rgba(255, 69, 58, 0.35)' : 'rgba(255, 214, 10, 0.35)';
         const subTrend = btc.trend === 'SIDEWAYS' && btc.priorTrend && btc.priorTrend !== 'NONE' ? ` [${btc.priorTrend}]` : '';
-        btcTag = `<span class="badge-tag" style="background: ${btcTrendBg}; border: 1px solid ${btcTrendBorder}; color: ${btcTrendColor}; padding: 2px 8px; border-radius: 4px; font-weight: 600; font-size: 11px;" title="Tren Macro BTC saat Entry: $${Number(btc.btcPrice || 0).toFixed(0)} (${btc.trend}${subTrend} vs EMA $${Number(btc.ema || 0).toFixed(0)})">🛡️ BTC: ${btc.trend}${subTrend}</span>`;
+        const candleDeltaShort = formatBtcCandleDelta(btc, false);
+        const candleDeltaFull = formatBtcCandleDelta(btc, true);
+        const candleLabel = candleDeltaShort ? ` · 1c ${candleDeltaShort}` : '';
+        const candleTitle = candleDeltaFull ? ` | ${candleDeltaFull}` : '';
+        btcTag = `<span class="badge-tag" style="background: ${btcTrendBg}; border: 1px solid ${btcTrendBorder}; color: ${btcTrendColor}; padding: 2px 8px; border-radius: 4px; font-weight: 600; font-size: 11px;" title="Tren Macro BTC saat Entry: $${Number(btc.btcPrice || 0).toFixed(0)} (${btc.trend}${subTrend} vs EMA $${Number(btc.ema || 0).toFixed(0)})${candleTitle}">🛡️ BTC: ${btc.trend}${subTrend}${candleLabel}</span>`;
       }
 
       let fundingTag = '';
@@ -3090,8 +3105,11 @@ function renderClosedTradesTable(trades) {
         const btcTf = rowBtc.timeframe || '1h';
         const btcPeriod = rowBtc.period || 50;
         const btcDiff = rowBtc.diffPct !== undefined ? ` (${rowBtc.diffPct >= 0 ? '+' : ''}${Number(rowBtc.diffPct).toFixed(2)}%)` : '';
-        const tooltip = `Kondisi Macro BTC saat Entry: ${btcLabel} (${btcArrow}) | Harga: $${btcPrice} vs EMA${btcPeriod}: $${btcEma} (TF ${btcTf})${btcDiff}`;
-        btcBadge = `<span class="badge-tag" style="font-size: 9.5px; padding: 1px 6px; margin-left: 3px; font-weight: 600; background: ${btcBg}; color: ${btcColor}; border: 1px solid ${btcBorder}; border-radius: 4px;" title="${escapeHtml(tooltip)}">BTC ${btcArrow} ${btcLabel} (1h)</span>`;
+        const candleDeltaShort = formatBtcCandleDelta(rowBtc, false);
+        const candleDeltaFull = formatBtcCandleDelta(rowBtc, true);
+        const candleBadgeText = candleDeltaShort ? ` · 1c ${candleDeltaShort}` : '';
+        const tooltip = `Kondisi Macro BTC saat Entry: ${btcLabel} (${btcArrow}) | Harga: $${btcPrice} vs EMA${btcPeriod}: $${btcEma} (TF ${btcTf})${btcDiff}${candleDeltaFull ? ` | ${candleDeltaFull}` : ''}`;
+        btcBadge = `<span class="badge-tag" style="font-size: 9.5px; padding: 1px 6px; margin-left: 3px; font-weight: 600; background: ${btcBg}; color: ${btcColor}; border: 1px solid ${btcBorder}; border-radius: 4px;" title="${escapeHtml(tooltip)}">BTC ${btcArrow} ${btcLabel} (${btcTf})${candleBadgeText}</span>`;
       } else if (t.paramsSnapshot?.btcCondition) {
         const cond = t.paramsSnapshot.btcCondition;
         const isBtcBull = cond.includes('BULLISH');
@@ -4141,7 +4159,20 @@ function openTradeDetailModal(tradeId, tradeIndex) {
       ${renderCompareRow('Leverage', snap.leverage, curr.leverage, 'x')}
       ${renderCompareRow('Tipe Margin', snap.marginType, curr.marginType)}
       ${renderCompareRow('Sumber Data Market', snap.dataSource, currScanner.dataSource)}
-      ${renderCompareRow('Kondisi Tren BTC (1h / EMA50)', snap.btcCondition || (snap.btcTrendStatus ? `${snap.btcTrendStatus.trend} ($${Math.round(snap.btcTrendStatus.btcPrice || 0)} vs EMA50 $${Math.round(snap.btcTrendStatus.ema || 0)} | TF 1h)` : undefined), undefined, '')}
+      ${(() => {
+        const btcSnap = t.btcTrendStatus || snap.btcTrendStatus;
+        const candleFull = formatBtcCandleDelta(btcSnap, true);
+        let btcCondVal = snap.btcCondition;
+        if (!btcCondVal && btcSnap) {
+          btcCondVal = `${btcSnap.trend} ($${Math.round(btcSnap.btcPrice || 0)} vs EMA${btcSnap.period || 50} $${Math.round(btcSnap.ema || 0)} | TF ${btcSnap.timeframe || '1h'})`;
+        }
+        if (btcCondVal && candleFull && !btcCondVal.includes('1-Candle')) {
+          btcCondVal += ` | ${candleFull}`;
+        }
+        const candleShort = formatBtcCandleDelta(btcSnap, false);
+        return renderCompareRow('Kondisi Tren BTC (1h / EMA50)', btcCondVal, undefined, '')
+          + renderCompareRow('BTC 1-Candle Δ saat Entry', candleShort || undefined, undefined, '');
+      })()}
       ${renderCompareRow('Perubahan Harga 24 Jam saat Entry', (t.priceChange24hPct ?? snap.priceChange24hPct ?? t.marketSnapshot?.priceChange24hPct ?? snap.marketSnapshot?.priceChange24hPct) !== undefined ? `${Number(t.priceChange24hPct ?? snap.priceChange24hPct ?? t.marketSnapshot?.priceChange24hPct ?? snap.marketSnapshot?.priceChange24hPct) >= 0 ? '+' : ''}${Number(t.priceChange24hPct ?? snap.priceChange24hPct ?? t.marketSnapshot?.priceChange24hPct ?? snap.marketSnapshot?.priceChange24hPct).toFixed(2)}%` : undefined, undefined, '')}
       ${renderCompareRow('Rem Rugi Harian (Circuit Breaker)', snap.maxDailyLossUsdt, currRisk.maxDailyLossUsdt, ' USDT', formatZeroDisabled(' USDT'))}
       ${renderCompareRow('Batas Saldo Pengaman (Floor)', snap.minSafetyBalanceUsdt, currRisk.minSafetyBalanceUsdt, ' USDT', formatZeroDisabled(' USDT'))}
@@ -4274,6 +4305,10 @@ function openTradeDetailModal(tradeId, tradeIndex) {
             const btcTf = btc?.timeframe || '1h';
             const btcPeriod = btc?.period || 50;
             const diffPct = btc?.diffPct !== undefined ? ` (${btc.diffPct >= 0 ? '+' : ''}${Number(btc.diffPct).toFixed(2)}%)` : '';
+            const candleDeltaShort = formatBtcCandleDelta(btc, false);
+            const candleDeltaHtml = candleDeltaShort
+              ? ` <span style="color: ${Number(btc.changePct) >= 0 ? '#30d158' : '#ff453a'}; font-weight: 700;">· 1-Candle Δ: ${escapeHtml(candleDeltaShort)}</span>`
+              : '';
             const isAligned = (detailSide === 'SHORT' && isBtcBear) || (detailSide === 'LONG' && isBtcBull);
             const alignBadge = isAligned ? '✅ Selaras Macro' : (trend === 'SIDEWAYS' ? '⚖️ Sideways' : '⚠️ Counter-Macro');
 
@@ -4284,7 +4319,7 @@ function openTradeDetailModal(tradeId, tradeIndex) {
                 ${trend} ${isBtcBull ? '▲' : isBtcBear ? '▼' : '◆'} <small style="font-size: 10px; font-weight: 600; opacity: 0.9;">${alignBadge}</small>
               </div>
               <div style="font-size: 10px; color: var(--text-muted); margin-top: 2px;">
-                ${btcPrice && btcEma ? `BTC <b>${btcPrice}</b> vs EMA${btcPeriod} <b>${btcEma}</b>${diffPct}` : escapeHtml(snap?.btcCondition || '-')}
+                ${btcPrice && btcEma ? `BTC <b>${btcPrice}</b> vs EMA${btcPeriod} <b>${btcEma}</b>${diffPct}${candleDeltaHtml}` : `${escapeHtml(snap?.btcCondition || '-')}${candleDeltaHtml}`}
               </div>
             </div>`;
           })()}
@@ -4469,10 +4504,11 @@ function openTradeDetailModal(tradeId, tradeIndex) {
                 const btc = snap?.btcTrendStatus || t.btcTrendStatus;
                 if (!btc) return '';
                 const btcColor = btc.trend === 'BULLISH' ? 'text-green' : btc.trend === 'BEARISH' ? 'text-red' : 'text-yellow';
+                const candleDeltaFull = formatBtcCandleDelta(btc, true);
                 return `
                 <div class="td-kpi-card">
                   <div class="td-kpi-label">🛡️ Tren Macro BTC Saat Entry</div>
-                  <div class="td-kpi-val ${btcColor}"><b>${btc.trend}</b> <small style="font-size:10.5px; color:var(--text-muted); font-weight:normal;">($${Number(btc.btcPrice || 0).toFixed(0)} / EMA $${Number(btc.ema || 0).toFixed(0)})</small></div>
+                  <div class="td-kpi-val ${btcColor}"><b>${btc.trend}</b> <small style="font-size:10.5px; color:var(--text-muted); font-weight:normal;">($${Number(btc.btcPrice || 0).toFixed(0)} / EMA $${Number(btc.ema || 0).toFixed(0)}${candleDeltaFull ? ` | ${escapeHtml(candleDeltaFull)}` : ''})</small></div>
                 </div>`;
               })()}
 

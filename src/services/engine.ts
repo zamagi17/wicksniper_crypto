@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { ActivePosition, BotConfig, BtcTrendStatus, ClosedTrade, EngineStatus, GridLayer, MarketSnapshot, PendingSignalWatchlistItem, PlannedSimLayer, PostExitSnapshot, ScheduleStatus, SmartMoneyConfig, SmartMoneyFlowStatus, SmartMoneySignal, SpikeAlert, SpikeSimResult, SymbolAnalysisResult, TradingScheduleConfig, DailySnapshot, CoinPerformanceRecord } from '../types';
+import { ActivePosition, BotConfig, BtcTrendSnapshot, BtcTrendStatus, ClosedTrade, EngineStatus, GridLayer, MarketSnapshot, PendingSignalWatchlistItem, PlannedSimLayer, PostExitSnapshot, ScheduleStatus, SmartMoneyConfig, SmartMoneyFlowStatus, SmartMoneySignal, SpikeAlert, SpikeSimResult, SymbolAnalysisResult, TradingScheduleConfig, DailySnapshot, CoinPerformanceRecord } from '../types';
 import { binanceFutures } from './binance';
 import { SpikeScanner } from './scanner';
 import { SmartMoneyScanner } from './smartMoneyScanner';
@@ -1748,6 +1748,11 @@ export class WickSniperEngine {
       filledAt: Date.now(),
     };
 
+    if (!this.getBtcTrendStatus()) {
+      await this.updateBtcTrendStatus().catch(() => null);
+    }
+    const entryBtcSnap = this.snapshotBtcTrend();
+
     const initialPos: ActivePosition = {
       id: `${symbol}_LONG_${Date.now()}`,
       symbol,
@@ -1769,9 +1774,9 @@ export class WickSniperEngine {
       trailingTpActive: false,
       highestPrice: currentPrice,
       lowestPrice: currentPrice,
-      entryTrend: (this.lastBtcTrendStatus?.trend || 'SIDEWAYS'),
-      entryBtcPrice: this.lastBtcTrendStatus?.btcPrice || binanceFutures.getLastBtcTrendStatus()?.btcPrice || undefined,
-      btcTrendStatus: this.lastBtcTrendStatus || binanceFutures.getLastBtcTrendStatus() || undefined,
+      entryTrend: entryBtcSnap?.trend || 'SIDEWAYS',
+      entryBtcPrice: entryBtcSnap?.btcPrice,
+      btcTrendStatus: entryBtcSnap,
       priceChange24hPct: initial24hChange,
       paramsSnapshot: {
         strategy: 'MOMENTUM_LONG',
@@ -1789,6 +1794,8 @@ export class WickSniperEngine {
         tradingMode: this.config.tradingMode,
         marginUsdt: actualMargin,
         leverage,
+        btcTrendStatus: entryBtcSnap,
+        btcCondition: this.formatBtcCondition(entryBtcSnap),
       },
       marketSnapshot: {
         volRatio: indicators?.volRatio,
@@ -2005,6 +2012,11 @@ export class WickSniperEngine {
       initialTargetTp2 = currentPrice * (1 - ((exitCfg.takeProfit2Pct && exitCfg.takeProfit2Pct > 0 ? exitCfg.takeProfit2Pct : exitCfg.takeProfitPct * 2) * (isLowVolume ? lowVolTpMult : 1.0)) / 100);
     }
 
+    if (!this.getBtcTrendStatus()) {
+      await this.updateBtcTrendStatus().catch(() => null);
+    }
+    const gridBtcSnap = this.snapshotBtcTrend();
+
     const initialPos: ActivePosition = {
       id: `${symbol}_${Date.now()}`,
       symbol,
@@ -2032,9 +2044,9 @@ export class WickSniperEngine {
       hardSlPrice: initialHardSl,
       slDescription: initialSlDesc,
       status: 'SNIPING',
-      entryTrend: (this.lastBtcTrendStatus?.trend || 'SIDEWAYS'),
-      entryBtcPrice: this.lastBtcTrendStatus?.btcPrice || binanceFutures.getLastBtcTrendStatus()?.btcPrice || undefined,
-      btcTrendStatus: this.lastBtcTrendStatus || binanceFutures.getLastBtcTrendStatus() || undefined,
+      entryTrend: gridBtcSnap?.trend || 'SIDEWAYS',
+      entryBtcPrice: gridBtcSnap?.btcPrice,
+      btcTrendStatus: gridBtcSnap,
       priceChange24hPct: initial24hChange,
       paramsSnapshot: {
         ...this.captureParamsSnapshot(),
@@ -5213,19 +5225,8 @@ export class WickSniperEngine {
       maxDailyLossUsdt: this.config.risk?.maxDailyLossUsdt,
       minSafetyBalanceUsdt: this.config.risk?.minSafetyBalanceUsdt,
       sessionAtEntry: this.isWithinTradingSchedule().activeSessionName || '24/7',
-      btcTrendStatus: this.getBtcTrendStatus() ? {
-        btcPrice: this.getBtcTrendStatus()?.btcPrice,
-        ema: this.getBtcTrendStatus()?.ema,
-        trend: this.getBtcTrendStatus()?.trend,
-        priorTrend: this.getBtcTrendStatus()?.priorTrend,
-        changePct: this.getBtcTrendStatus()?.changePct,
-        diffPct: this.getBtcTrendStatus()?.diffPct,
-        timeframe: this.getBtcTrendStatus()?.timeframe || '1h',
-        period: this.getBtcTrendStatus()?.period || 50,
-      } : undefined,
-      btcCondition: this.getBtcTrendStatus()
-        ? `${this.getBtcTrendStatus()?.trend} (BTC $${Math.round(this.getBtcTrendStatus()?.btcPrice || 0).toLocaleString('en-US')} vs EMA50 $${Math.round(this.getBtcTrendStatus()?.ema || 0).toLocaleString('en-US')} | TF 1h${this.getBtcTrendStatus()?.diffPct !== undefined ? ` ${this.getBtcTrendStatus()?.diffPct! >= 0 ? '+' : ''}${this.getBtcTrendStatus()?.diffPct!.toFixed(2)}%` : ''})`
-        : 'TIDAK DIKETAHUI',
+      btcTrendStatus: this.snapshotBtcTrend(),
+      btcCondition: this.formatBtcCondition(this.snapshotBtcTrend()),
     };
   }
 
@@ -5709,6 +5710,7 @@ export class WickSniperEngine {
         }
       }
 
+      const finalBtcSnap = this.snapshotBtcTrend(pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus);
       const trade: ClosedTrade = {
         id: Math.random().toString(36).substring(2, 9),
         symbol: pos.symbol,
@@ -5774,10 +5776,8 @@ export class WickSniperEngine {
           targetTpPrice: pos.targetTpPrice,
           targetTp2Price: pos.targetTp2Price,
           hardSlPrice: pos.hardSlPrice,
-          btcTrendStatus: pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus || this.getBtcTrendStatus() || undefined,
-          btcCondition: (pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus || this.getBtcTrendStatus())
-            ? `${(pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus || this.getBtcTrendStatus())?.trend} (BTC $${Math.round((pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus || this.getBtcTrendStatus())?.btcPrice || 0).toLocaleString('en-US')} vs EMA50 $${Math.round((pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus || this.getBtcTrendStatus())?.ema || 0).toLocaleString('en-US')} | TF 1h)`
-            : 'TIDAK DIKETAHUI',
+          btcTrendStatus: finalBtcSnap,
+          btcCondition: this.formatBtcCondition(finalBtcSnap),
           priceChange24hPct: pos.priceChange24hPct ?? finalMarketSnapshot?.priceChange24hPct ?? (pos.paramsSnapshot?.priceChange24hPct !== undefined ? parseFloat(pos.paramsSnapshot.priceChange24hPct) : undefined),
         },
         marketSnapshot: finalMarketSnapshot,
@@ -5786,7 +5786,7 @@ export class WickSniperEngine {
         targetTp2Price: pos.targetTp2Price,
         hardSlPrice: pos.hardSlPrice,
         partialTpDone: pos.partialTpDone || false,
-        btcTrendStatus: pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus || this.getBtcTrendStatus() || undefined,
+        btcTrendStatus: finalBtcSnap,
         fundingRatePct: pos.fundingRatePct ?? pos.paramsSnapshot?.fundingRatePct,
         rsi15m: pos.rsi15m ?? pos.paramsSnapshot?.rsi15m,
         priceChange24hPct: pos.priceChange24hPct ?? finalMarketSnapshot?.priceChange24hPct ?? (pos.paramsSnapshot?.priceChange24hPct !== undefined ? parseFloat(pos.paramsSnapshot.priceChange24hPct) : undefined),
@@ -6740,9 +6740,9 @@ export class WickSniperEngine {
             hardSlPrice,
             status: 'SNIPING',
             entryReason: isSm ? 'Posisi Binance Live Diadopsi Otomatis' : isAntiM ? 'Posisi Anti-Martingale LIVE Diadopsi' : undefined,
-            entryTrend: (this.lastBtcTrendStatus?.trend || 'SIDEWAYS'),
-            entryBtcPrice: this.lastBtcTrendStatus?.btcPrice || binanceFutures.getLastBtcTrendStatus()?.btcPrice || undefined,
-            btcTrendStatus: this.lastBtcTrendStatus || binanceFutures.getLastBtcTrendStatus() || undefined,
+            entryTrend: (this.getBtcTrendStatus()?.trend || 'SIDEWAYS'),
+            entryBtcPrice: this.getBtcTrendStatus()?.btcPrice,
+            btcTrendStatus: this.snapshotBtcTrend(),
             priceChange24hPct: this.scanner.getTickerStats(livePos.symbol)?.change24hPct,
             paramsSnapshot: {
               ...this.captureParamsSnapshot(),
@@ -7215,6 +7215,34 @@ export class WickSniperEngine {
 
   public getBtcTrendStatus(): BtcTrendStatus | null {
     return this.lastBtcTrendStatus || binanceFutures.getLastBtcTrendStatus();
+  }
+
+  private snapshotBtcTrend(btc?: BtcTrendSnapshot | null): BtcTrendSnapshot | undefined {
+    const src = btc || this.getBtcTrendStatus();
+    if (!src) return undefined;
+    return {
+      btcPrice: src.btcPrice,
+      ema: src.ema,
+      trend: src.trend,
+      ...(src.priorTrend ? { priorTrend: src.priorTrend } : {}),
+      ...(src.changePct !== undefined ? { changePct: src.changePct } : {}),
+      ...(src.diffUsdt !== undefined ? { diffUsdt: src.diffUsdt } : {}),
+      ...(src.diffPct !== undefined ? { diffPct: src.diffPct } : {}),
+      timeframe: src.timeframe || '1h',
+      period: src.period || 50,
+      ...(src.isFlashDump !== undefined ? { isFlashDump: src.isFlashDump } : {}),
+      ...(src.isFlashSurge !== undefined ? { isFlashSurge: src.isFlashSurge } : {}),
+    };
+  }
+
+  private formatBtcCondition(btc?: BtcTrendSnapshot | null): string {
+    if (!btc) return 'TIDAK DIKETAHUI';
+    const tf = btc.timeframe || '1h';
+    const period = btc.period || 50;
+    const diffStr = btc.diffPct !== undefined ? ` ${btc.diffPct >= 0 ? '+' : ''}${btc.diffPct.toFixed(2)}%` : '';
+    const candleStr = btc.changePct !== undefined ? ` | 1-Candle Δ: ${btc.changePct >= 0 ? '+' : ''}${btc.changePct.toFixed(2)}%` : '';
+    const flagStr = btc.isFlashDump ? ' ⚠️DUMP' : (btc.isFlashSurge ? ' 🚀SURGE' : '');
+    return `${btc.trend} (BTC $${Math.round(btc.btcPrice || 0).toLocaleString('en-US')} vs EMA${period} $${Math.round(btc.ema || 0).toLocaleString('en-US')} | TF ${tf}${diffStr}${candleStr}${flagStr})`;
   }
 
   public async analyzeSymbol(rawSymbol: string): Promise<SymbolAnalysisResult> {
@@ -8640,6 +8668,11 @@ export class WickSniperEngine {
       });
     }
 
+    if (!signal.btcTrendStatus && !this.getBtcTrendStatus()) {
+      await this.updateBtcTrendStatus().catch(() => null);
+    }
+    const entryBtcSnap = this.snapshotBtcTrend(signal.btcTrendStatus);
+
     const initialPos: ActivePosition = {
       id: `${symbol}_SM_${Date.now()}`,
       symbol,
@@ -8672,9 +8705,9 @@ export class WickSniperEngine {
       bepTriggerPrice: effectiveBepTrigger,
       isAutoBepDone: false,
       entryReason: signal.reason,
-      entryTrend: signal.btcTrendStatus?.trend || this.lastBtcTrendStatus?.trend || 'SIDEWAYS',
-      entryBtcPrice: signal.btcTrendStatus?.btcPrice || this.lastBtcTrendStatus?.btcPrice || binanceFutures.getLastBtcTrendStatus()?.btcPrice || undefined,
-      btcTrendStatus: signal.btcTrendStatus,
+      entryTrend: entryBtcSnap?.trend || 'SIDEWAYS',
+      entryBtcPrice: entryBtcSnap?.btcPrice,
+      btcTrendStatus: entryBtcSnap,
       fundingRatePct: signal.fundingRatePct,
       rsi15m: signal.rsi15m,
       priceChange24hPct: change24h,
@@ -8737,7 +8770,8 @@ export class WickSniperEngine {
         marginUsdt: actualMargin,
         leverage,
         signalReason: signal.reason,
-        btcTrendStatus: signal.btcTrendStatus,
+        btcTrendStatus: entryBtcSnap,
+        btcCondition: this.formatBtcCondition(entryBtcSnap),
         fundingRatePct: signal.fundingRatePct,
         rsi15m: signal.rsi15m,
         maxRsiShort: smCfg.maxRsiShort ?? 65,
