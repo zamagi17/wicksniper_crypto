@@ -12,7 +12,11 @@ export interface BotConfig {
     volumeSpikeMultiplier: number;
     minPriceUsdt: number;
     maxPriceUsdt: number;
-    max24hChangePct?: number; // Batas maksimal kenaikan 24 jam untuk menghindari monster pump (misal: 40.0)
+    max24hChangePct?: number; // Batas atas kenaikan 24 jam untuk menghindari monster pump (misal: 35.0, 0 = nonaktif)
+    min24hChangePct?: number; // Batas bawah penurunan 24 jam asimetris untuk menghindari koin dump ekstrem / squeeze (misal: -20.0, 0 = nonaktif)
+    fundingRateFilterEnabled?: boolean; // Aktifkan filter funding rate untuk Wick Sniper SHORT & Anti-Martingale LONG (default: true)
+    minFundingRatePct?: number; // Batas bawah funding rate (%) anti-squeeze (misal: -0.10, 0 = nonaktif)
+    maxFundingRatePct?: number; // Batas atas funding rate (%) anti crowded long (misal: 0.10, 0 = nonaktif)
     excludeSymbols: string[];
     cooldownMinutes: number;
     whitelistEnabled?: boolean;
@@ -76,6 +80,7 @@ export interface BotConfig {
     arithmeticStepPct?: number;              // Kenaikan lot bertahap per layer (%, default: 25%)
     maxMarginPerLayerCap?: number;           // Plafon maksimal margin per layer (USDT, default: 55)
     deployAllLayersAtOnce?: boolean;         // Pasang seluruh limit order grid sekaligus ke orderbook (default: false)
+    minLayerFillDelaySeconds?: number;       // Jeda minimal (detik) sejak entry L0 sebelum Layer 2+ boleh terisi/dipasang (default: 10, 0 = nonaktif)
   };
   exit: {
     takeProfitPct: number;

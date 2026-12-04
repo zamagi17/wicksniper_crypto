@@ -1611,10 +1611,36 @@
           </div>
 
           <div class="form-row" style="background: rgba(255, 59, 48, 0.06); border: 1px dashed rgba(255, 59, 48, 0.4); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 16px;">
-            <div class="form-group" style="flex: 1;">
-              <label>🚨 Max Perubahan 24 Jam (%) <span class="badge-tag badge-wick-only">⚡ Khusus Wick</span></label>
-              <input type="number" id="cfg-max-24h-change" min="0" step="5" class="form-control" placeholder="40">
-              <small class="form-hint">Blokir koin dengan perubahan harga 24 jam > X% untuk menghindari monster pump (Standar: 40%). Isi 0 untuk nonaktif.</small>
+            <div class="form-group" style="flex: 1; min-width: 200px;">
+              <label>🚨 Max Perubahan 24 Jam (%) <span class="badge-tag badge-wick-only">⚡ Wick &amp; Anti-M</span></label>
+              <input type="number" id="cfg-max-24h-change" min="0" step="5" class="form-control" placeholder="0">
+              <small class="form-hint">Batas atas asimetris: blokir jika perubahan 24 jam &gt; +X%. Default: 0 (Nonaktif).</small>
+            </div>
+            <div class="form-group" style="flex: 1; min-width: 200px;">
+              <label>🛡️ Min Perubahan 24 Jam (%) <span class="badge-tag badge-wick-only">⚡ Anti-Squeeze</span></label>
+              <input type="number" id="cfg-min-24h-change" max="0" step="1" class="form-control" placeholder="-20">
+              <small class="form-hint">Batas bawah asimetris: blokir jika perubahan 24 jam &lt; -X% (Standar: -20%). Isi 0 untuk nonaktif.</small>
+            </div>
+          </div>
+
+          <!-- FILTER FUNDING RATE (WICK SNIPER SHORT & ANTI-MARTINGALE LONG) -->
+          <div class="form-row" style="background: rgba(245, 158, 11, 0.05); border: 1px dashed rgba(245, 158, 11, 0.4); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 16px;">
+            <div class="form-group" style="grid-column: span 2; margin-bottom: 8px;">
+              <label style="display: flex; align-items: center; gap: 8px; font-weight: 700; cursor: pointer; color: #f59e0b; font-size: 13.5px;">
+                <input type="checkbox" id="cfg-wick-funding-enabled" style="width: 16px; height: 16px; accent-color: #f59e0b;">
+                🛡️ Filter Funding Rate (Wick Sniper SHORT &amp; Anti-Martingale LONG) <span class="badge-tag" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.35);">Anti-Squeeze</span>
+              </label>
+              <small class="form-hint">Blokir koin dengan funding rate ekstrem (misal &lt; -0.10% crowded short / risiko squeeze). Berlaku independen untuk Wick Sniper SHORT &amp; Anti-Martingale LONG.</small>
+            </div>
+            <div class="form-group" style="flex: 1; min-width: 180px;">
+              <label>Min Funding Rate (%)</label>
+              <input type="number" id="cfg-wick-min-funding" max="0" step="0.01" class="form-control" placeholder="-0.10">
+              <small class="form-hint">Blokir jika Funding &lt; X% (Standar: -0.10%). Isi 0 untuk nonaktif.</small>
+            </div>
+            <div class="form-group" style="flex: 1; min-width: 180px;">
+              <label>Max Funding Rate (%)</label>
+              <input type="number" id="cfg-wick-max-funding" min="0" step="0.01" class="form-control" placeholder="0">
+              <small class="form-hint">Blokir jika Funding &gt; +X% (Opsional, misal 0.10%). Isi 0 untuk nonaktif.</small>
             </div>
           </div>
 
@@ -2021,6 +2047,11 @@
               <label>Plafon Margin Per Layer (USDT)</label>
               <input type="number" id="cfg-grid-max-margin-cap" min="5" max="500" step="5" class="form-control" placeholder="55">
               <small class="form-hint">Maks modal 1 layer (Gaya leader: 55 USDT).</small>
+            </div>
+            <div class="form-group" style="flex: 1; min-width: 180px;">
+              <label>⏱️ Delay Layer 2+ (Detik) <span class="badge-tag badge-wick-only">⚡ Guardrail</span></label>
+              <input type="number" id="cfg-grid-layer-delay-sec" min="0" max="300" step="1" class="form-control" placeholder="10">
+              <small class="form-hint">Dalam X detik pertama sejak L0, Layer 2+ dilarang terbuka/terisi (biarkan uji SL). Jika &gt; 0, mode Pasang Sekaligus otomatis nonaktif.</small>
             </div>
             <div class="form-group" style="flex: 1; min-width: 240px; align-self: center; display: flex; align-items: center; gap: 8px;">
               <label style="margin: 0; display: flex; align-items: center; gap: 8px; cursor: pointer;">

@@ -149,6 +149,7 @@ export class WickSniperEngine {
   private closingSymbols: Set<string> = new Set();
   private syncingTpSymbols: Set<string> = new Set();
   private pyramidingSymbols: Set<string> = new Set();
+  private deployingQueueSymbols: Set<string> = new Set();
   private lastPyramidingAt: Map<string, number> = new Map();
   private orderAudit: Map<string, { lastEvent: string; lastTs: number; status: string }> = new Map();
   private closedTrades: ClosedTrade[] = [];
@@ -374,6 +375,11 @@ export class WickSniperEngine {
         upperWickPullbackMinPct: 0.3,
         upperWickPullbackMaxWaitSeconds: 5,
         min24hVolumeUsdt: 1500000,
+        max24hChangePct: 0,
+        min24hChangePct: -20,
+        fundingRateFilterEnabled: true,
+        minFundingRatePct: -0.10,
+        maxFundingRatePct: 0,
         maxSpreadPct: 0.25,
         minRsi1m: 30,
         minRsiCooldownMinutes: 10,
@@ -412,6 +418,7 @@ export class WickSniperEngine {
         arithmeticStepPct: 25,
         maxMarginPerLayerCap: 55,
         deployAllLayersAtOnce: false,
+        minLayerFillDelaySeconds: 10,
       },
       exit: {
         takeProfitPct: 1.0,
@@ -1123,16 +1130,30 @@ export class WickSniperEngine {
       return;
     }
 
-    // Filter Kenaikan 24 Jam (Mencegah Monster Parabolic Pump)
+    // Filter Perubahan Harga 24 Jam Asimetris (Batas Atas & Batas Bawah untuk Wick Sniper SHORT & Anti-Martingale LONG)
     const max24hChangePct = this.config.scanner?.max24hChangePct ?? 0;
+    const rawMin24hChangePct = this.config.scanner?.min24hChangePct ?? 0;
+    const min24hChangePct = rawMin24hChangePct > 0 ? -rawMin24hChangePct : rawMin24hChangePct;
     const priceChange24h = alert.priceChange24hPct ?? this.scanner.getTickerStats(symbol)?.change24hPct ?? 0;
-    if (max24hChangePct > 0 && Math.abs(priceChange24h) > max24hChangePct) {
+    if (max24hChangePct > 0 && priceChange24h > max24hChangePct) {
       const cooldownMins = this.config.scanner?.cooldownMinutes || 10;
       this.scanner.setCooldown(symbol, cooldownMins);
-      const reason = `Perubahan 24 jam (${priceChange24h >= 0 ? '+' : ''}${priceChange24h.toFixed(1)}%) melebihi batas aman (±${max24hChangePct}%)`;
+      const reason = `Perubahan 24 jam (${priceChange24h >= 0 ? '+' : ''}${priceChange24h.toFixed(1)}%) melebihi batas atas (+${max24hChangePct}%)`;
       logger.log(
         'WARN',
         `🛡️ [MAX 24H SKIP] ${symbol} (+${alert.surgePct.toFixed(2)}% dalam ${alert.lookbackSeconds}s): Dilewati karena ${reason}. Menghindari monster pump parabolik (cooldown ${cooldownMins}m).`,
+        symbol
+      );
+      this.recordSkippedSpike(alert, reason, defaultSide);
+      return;
+    }
+    if (min24hChangePct < 0 && priceChange24h < min24hChangePct) {
+      const cooldownMins = this.config.scanner?.cooldownMinutes || 10;
+      this.scanner.setCooldown(symbol, cooldownMins);
+      const reason = `Perubahan 24 jam (${priceChange24h.toFixed(1)}%) di bawah batas bawah (${min24hChangePct}%)`;
+      logger.log(
+        'WARN',
+        `🛡️ [MIN 24H SKIP] ${symbol} (+${alert.surgePct.toFixed(2)}% dalam ${alert.lookbackSeconds}s): Dilewati karena ${reason}. Menghindari koin dump ekstrem / risiko squeeze (cooldown ${cooldownMins}m).`,
         symbol
       );
       this.recordSkippedSpike(alert, reason, defaultSide);
@@ -1343,6 +1364,31 @@ export class WickSniperEngine {
         && indicators?.rsi1m !== undefined
         && indicators.rsi1m > maxRsi1m;
       const simulationSide: 'SHORT' | 'LONG' = (isMomentumLongCandidate || isAntiMartingaleLong) ? 'LONG' : 'SHORT';
+
+      // Filter Funding Rate Dua Sisi (Anti-Squeeze / Crowded Positioning untuk Wick Sniper SHORT & Anti-Martingale LONG)
+      const wickFundingEnabled = this.config.scanner?.fundingRateFilterEnabled !== false;
+      if (wickFundingEnabled && !isMomentumLongCandidate && indicators?.fundingRatePct !== undefined) {
+        const rawMinFr = this.config.scanner?.minFundingRatePct ?? -0.10;
+        const minFr = rawMinFr > 0 ? -rawMinFr : rawMinFr;
+        const maxFr = this.config.scanner?.maxFundingRatePct ?? 0;
+        const fr = indicators.fundingRatePct;
+        const cooldownMins = this.config.scanner?.cooldownMinutes || 10;
+
+        if (minFr < 0 && fr < minFr) {
+          this.scanner.setCooldown(symbol, cooldownMins);
+          const reason = `Funding Rate (${fr.toFixed(3)}%) di bawah batas bawah (${minFr.toFixed(2)}%) — anti crowded short / squeeze`;
+          logger.log('WARN', `🛡️ [FUNDING SKIP] ${symbol} (${simulationSide}): Dilewati karena ${reason} (cooldown ${cooldownMins}m).`, symbol);
+          this.recordSkippedSpike(alert, reason, simulationSide);
+          return;
+        }
+        if (maxFr > 0 && fr > maxFr) {
+          this.scanner.setCooldown(symbol, cooldownMins);
+          const reason = `Funding Rate (+${fr.toFixed(3)}%) melebihi batas atas (+${maxFr.toFixed(2)}%) — anti crowded long`;
+          logger.log('WARN', `🛡️ [FUNDING SKIP] ${symbol} (${simulationSide}): Dilewati karena ${reason} (cooldown ${cooldownMins}m).`, symbol);
+          this.recordSkippedSpike(alert, reason, simulationSide);
+          return;
+        }
+      }
 
       // Proteksi Cooldown Pasca Macro Cut-Loss (Hanya aktif jika scanner.btcTrendFilterEnabled diaktifkan)
       const scannerBtcFilterOn = this.config.scanner?.btcTrendFilterEnabled === true;
@@ -2357,9 +2403,12 @@ export class WickSniperEngine {
       // SMART GRID QUEUE: Untuk SHORT, pasang Limit Order jaring atas ke Binance.
       // Untuk Anti-Martingale LONG, beli tambahan berada DI ATAS harga pasar (tidak bisa Limit Buy biasa karena langsung match);
       // jaring atas dipantau real-time oleh monitorPositions untuk memicu Market Buy seketika saat harga tembus naik!
-      const QUEUE_DEPTH = gridCfg.deployAllLayersAtOnce ? layers.length : 2;
-      const initialActiveLayers = isAntiMartingaleLong ? [] : layers.slice(1, 1 + QUEUE_DEPTH);
-      const queuedLayers = isAntiMartingaleLong ? [] : layers.slice(1 + QUEUE_DEPTH);
+      // Jika minLayerFillDelaySeconds > 0, tunda pemasangan Layer #1+ selama X detik pertama (deployAllLayersAtOnce dinonaktifkan).
+      const layerDelaySec = Math.max(0, gridCfg.minLayerFillDelaySeconds ?? 0);
+      const effectiveDeployAll = layerDelaySec > 0 ? false : !!gridCfg.deployAllLayersAtOnce;
+      const QUEUE_DEPTH = effectiveDeployAll ? layers.length : 2;
+      const initialActiveLayers = (isAntiMartingaleLong || layerDelaySec > 0) ? [] : layers.slice(1, 1 + QUEUE_DEPTH);
+      const queuedLayers = (isAntiMartingaleLong || layerDelaySec > 0) ? layers.slice(1) : layers.slice(1 + QUEUE_DEPTH);
 
       const batchPayload = initialActiveLayers.map((l) => ({
         symbol,
@@ -2379,7 +2428,13 @@ export class WickSniperEngine {
       if (isAntiMartingaleLong && layers.length > 1) {
         logger.log(
           'INFO',
-          `🪜 [ANTI-MARTINGALE PYRAMID SIAGA] ${symbol} LONG: ${layers.length - 1} jaring beli atas (${layers.slice(1).map((l) => `#${l.layerIndex} @ $${formatCryptoPrice(l.price)}`).join(', ')}) siap ditembak Market Buy saat harga naik.`,
+          `🪜 [ANTI-MARTINGALE PYRAMID SIAGA] ${symbol} LONG: ${layers.length - 1} jaring beli atas (${layers.slice(1).map((l) => `#${l.layerIndex} @ $${formatCryptoPrice(l.price)}`).join(', ')}) siap ditembak Market Buy saat harga naik${layerDelaySec > 0 ? ` (jeda awal ${layerDelaySec}s)` : ''}.`,
+          symbol
+        );
+      } else if (!isAntiMartingaleLong && layerDelaySec > 0 && layers.length > 1) {
+        logger.log(
+          'INFO',
+          `⏱️ [LAYER DELAY AKTIF] ${symbol}: Pemasangan Layer #1+ (${layers.length - 1} jaring) ditunda selama ${layerDelaySec} detik pertama sejak entry (biarkan L0 uji SL jika langsung bablas).`,
           symbol
         );
       }
@@ -2745,9 +2800,14 @@ export class WickSniperEngine {
       // - Mode LIVE: SHORT memakai Limit Order di Binance (syncLivePositions), sedangkan Anti-Martingale LONG
       //   dipicu Market Buy seketika oleh bot saat harga menembus jaring atas (pyramiding breakout)
       const isAntiMartingale = pos.strategyType === 'WICK_SNIPER_ANTI_MARTINGALE';
+      const layerDelayMs = pos.strategyType !== 'SMART_MONEY'
+        ? Math.max(0, (this.config.grid?.minLayerFillDelaySeconds ?? 0) * 1000)
+        : 0;
+      const isLayerDelayBlocking = layerDelayMs > 0 && (Date.now() - pos.openedAt) < layerDelayMs;
       if (this.config.tradingMode === 'PAPER') {
         let layersChanged = false;
         for (const layer of pos.layers) {
+          if (layer.layerIndex > 0 && isLayerDelayBlocking) continue;
           const isHit = isAntiMartingale
             ? (currentPrice >= layer.price && (!!this.config.exit.trailingTpEnabled || layer.price < pos.targetTpPrice))
             : (pos.side === 'LONG' ? (currentPrice <= layer.price) : (currentPrice >= layer.price));
@@ -2790,6 +2850,7 @@ export class WickSniperEngine {
       } else if (
         isAntiMartingale &&
         pos.status === 'SNIPING' &&
+        !isLayerDelayBlocking &&
         !pos.trailingTpActive &&
         !this.pyramidingSymbols.has(symbol) &&
         !this.closingSymbols.has(symbol) &&
@@ -4559,8 +4620,16 @@ export class WickSniperEngine {
     if (this.config.tradingMode !== 'LIVE' || !pos.layers) return;
     if (pos.strategyType === 'WICK_SNIPER_ANTI_MARTINGALE') return;
     if (pos.status === 'CLOSING' || pos.status === 'CLOSED') return;
+    if (this.deployingQueueSymbols.has(pos.symbol)) return;
 
-    const QUEUE_DEPTH = this.config.grid.deployAllLayersAtOnce ? 999 : 2;
+    const isWickGrid = pos.strategyType !== 'SMART_MONEY';
+    const layerDelayMs = isWickGrid ? Math.max(0, (this.config.grid?.minLayerFillDelaySeconds ?? 0) * 1000) : 0;
+    if (layerDelayMs > 0 && (Date.now() - pos.openedAt) < layerDelayMs) {
+      return;
+    }
+
+    const effectiveDeployAll = (isWickGrid && layerDelayMs > 0) ? false : !!this.config.grid.deployAllLayersAtOnce;
+    const QUEUE_DEPTH = effectiveDeployAll ? 999 : 2;
     // Hitung berapa layer SELL yang saat ini berstatus PENDING dan aktif memiliki orderId di Binance
     const activeBinanceLayers = pos.layers.filter(
       (l) => l.status === 'PENDING' && l.orderId && l.layerIndex > 0
@@ -4579,6 +4648,7 @@ export class WickSniperEngine {
       return; // Semua layer sudah terpasang atau terisi
     }
 
+    this.deployingQueueSymbols.add(pos.symbol);
     logger.log(
       'INFO',
       `🚀 [SMART GRID QUEUE] ${pos.symbol}: Memajukan Layer #${nextQueuedLayer.layerIndex} dari antrean ke Binance Limit Order @ $${nextQueuedLayer.price.toFixed(6)} (Qty: ${nextQueuedLayer.qty})`,
@@ -4621,6 +4691,8 @@ export class WickSniperEngine {
       }
     } catch (e: any) {
       logger.log('ERROR', `❌ [GRID QUEUE ERROR] ${pos.symbol} Layer #${nextQueuedLayer.layerIndex}: ${e.message}`, pos.symbol);
+    } finally {
+      this.deployingQueueSymbols.delete(pos.symbol);
     }
   }
 
@@ -5169,6 +5241,7 @@ export class WickSniperEngine {
       arithmeticStepPct: this.config.grid?.arithmeticStepPct,
       maxMarginPerLayerCap: this.config.grid?.maxMarginPerLayerCap,
       deployAllLayersAtOnce: this.config.grid?.deployAllLayersAtOnce,
+      minLayerFillDelaySeconds: this.config.grid?.minLayerFillDelaySeconds ?? 10,
 
       // Exit & Protection
       takeProfitPct: this.config.exit?.takeProfitPct,
@@ -5248,6 +5321,10 @@ export class WickSniperEngine {
       min24hVolumeUsdt: this.config.scanner?.min24hVolumeUsdt,
       max24hVolumeUsdt: this.config.scanner?.max24hVolumeUsdt,
       max24hChangePct: this.config.scanner?.max24hChangePct,
+      min24hChangePct: this.config.scanner?.min24hChangePct,
+      fundingRateFilterEnabled: this.config.scanner?.fundingRateFilterEnabled,
+      minFundingRatePct: this.config.scanner?.minFundingRatePct,
+      maxFundingRatePct: this.config.scanner?.maxFundingRatePct,
       maxSpreadPct: this.config.scanner?.maxSpreadPct,
       cooldownMinutes: this.config.scanner?.cooldownMinutes,
       skipBottomRejectionEnabled: this.config.scanner?.skipBottomRejectionEnabled,
@@ -6488,6 +6565,19 @@ export class WickSniperEngine {
       const holdRemainingMs = Math.max(0, holdDeadlineAt - now);
       pos.holdDeadlineAt = holdDeadlineAt;
       pos.holdRemainingSeconds = Math.ceil(holdRemainingMs / 1000);
+
+      // Lepas antrean Layer #1+ LIVE setelah masa delay awal (minLayerFillDelaySeconds) berakhir
+      if (
+        this.config.tradingMode === 'LIVE' &&
+        pos.strategyType !== 'WICK_SNIPER_ANTI_MARTINGALE' &&
+        pos.strategyType !== 'MOMENTUM_LONG' &&
+        pos.layers?.some((l) => l.layerIndex > 0 && l.status === 'PENDING' && !l.orderId)
+      ) {
+        const layerDelayMs = Math.max(0, (this.config.grid?.minLayerFillDelaySeconds ?? 0) * 1000);
+        if (layerDelayMs === 0 || now - pos.openedAt >= layerDelayMs) {
+          void this.deployNextGridLayerInQueue(pos);
+        }
+      }
 
       // Evaluasi perpanjangan jika sisa waktu <= extendSec (misal 30 detik) dan limit perpanjangan belum habis
       const isLongPos = pos.side === 'LONG';

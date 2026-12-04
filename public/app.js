@@ -5411,7 +5411,12 @@ function populateSettingsForm(cfg) {
   setVal('cfg-max-spread', cfg.scanner?.maxSpreadPct ?? 0.25);
   const abCheckbox = document.getElementById('cfg-auto-blacklist');
   if (abCheckbox) abCheckbox.checked = !!cfg.scanner?.autoBlacklist;
-  setVal('cfg-max-24h-change', cfg.scanner?.max24hChangePct ?? 40);
+  setVal('cfg-max-24h-change', cfg.scanner?.max24hChangePct ?? 0);
+  setVal('cfg-min-24h-change', cfg.scanner?.min24hChangePct ?? -20);
+  const wickFundingCb = document.getElementById('cfg-wick-funding-enabled');
+  if (wickFundingCb) wickFundingCb.checked = cfg.scanner?.fundingRateFilterEnabled !== false;
+  setVal('cfg-wick-min-funding', cfg.scanner?.minFundingRatePct ?? -0.10);
+  setVal('cfg-wick-max-funding', cfg.scanner?.maxFundingRatePct ?? 0);
 
   const emaTrendCheckbox = document.getElementById('cfg-ema-trend-enabled');
   if (emaTrendCheckbox) {
@@ -5601,6 +5606,7 @@ function populateSettingsForm(cfg) {
   setVal('cfg-grid-sizing-type', cfg.grid?.sizingType || 'GEOMETRIC');
   setVal('cfg-grid-arithmetic-step', cfg.grid?.arithmeticStepPct ?? 25);
   setVal('cfg-grid-max-margin-cap', cfg.grid?.maxMarginPerLayerCap ?? 55);
+  setVal('cfg-grid-layer-delay-sec', cfg.grid?.minLayerFillDelaySeconds ?? 10);
   const deployAllCheckbox = document.getElementById('cfg-grid-deploy-all-layers');
   if (deployAllCheckbox) {
     deployAllCheckbox.checked = !!cfg.grid?.deployAllLayersAtOnce;
@@ -5913,7 +5919,11 @@ function getSettingsFormData() {
       max24hVolumeUsdt: parseFloat(getVal('cfg-max-24h-vol', '300000000')) || 0,
       maxSpreadPct: parseFloat(getVal('cfg-max-spread', '0.25')) || 0,
       autoBlacklist: !!document.getElementById('cfg-auto-blacklist')?.checked,
-      max24hChangePct: parseFloat(getVal('cfg-max-24h-change', '40')) || 0,
+      max24hChangePct: parseFloat(getVal('cfg-max-24h-change', '0')) || 0,
+      min24hChangePct: parseFloat(getVal('cfg-min-24h-change', '-20')) || 0,
+      fundingRateFilterEnabled: !!document.getElementById('cfg-wick-funding-enabled')?.checked,
+      minFundingRatePct: parseFloat(getVal('cfg-wick-min-funding', '-0.10')) || 0,
+      maxFundingRatePct: parseFloat(getVal('cfg-wick-max-funding', '0')) || 0,
       emaTrendFilterEnabled: !!document.getElementById('cfg-ema-trend-enabled')?.checked,
       emaTrendFastPeriod: parseInt(getVal('cfg-ema-fast-period', '9'), 10) || 9,
       emaTrendSlowPeriod: parseInt(getVal('cfg-ema-slow-period', '21'), 10) || 21,
@@ -6023,6 +6033,7 @@ function getSettingsFormData() {
       sizingType: getVal('cfg-grid-sizing-type', 'GEOMETRIC'),
       arithmeticStepPct: parseFloat(getVal('cfg-grid-arithmetic-step', '25')) || 25,
       maxMarginPerLayerCap: parseFloat(getVal('cfg-grid-max-margin-cap', '55')) || 55,
+      minLayerFillDelaySeconds: Math.max(0, parseInt(getVal('cfg-grid-layer-delay-sec', '10'), 10) || 0),
       deployAllLayersAtOnce: !!document.getElementById('cfg-grid-deploy-all-layers')?.checked,
     },
     apiKey: (getVal('cfg-api-key', '') || '').trim(),
