@@ -1479,8 +1479,11 @@ export class BinanceFuturesClient {
     }, effectiveInterval);
   }
 
-  public onTickers(callback: (tickers: any[]) => void) {
+  public onTickers(callback: (tickers: any[]) => void): () => void {
     this.tickerListeners.push(callback);
+    return () => {
+      this.tickerListeners = this.tickerListeners.filter((fn) => fn !== callback);
+    };
   }
 
   public isConnected(): boolean {
@@ -1620,8 +1623,11 @@ export class BinanceFuturesClient {
     }
   }
 
-  public onOrderTradeUpdate(callback: (order: any) => void) {
+  public onOrderTradeUpdate(callback: (order: any) => void): () => void {
     this.orderTradeListeners.push(callback);
+    return () => {
+      this.orderTradeListeners = this.orderTradeListeners.filter((fn) => fn !== callback);
+    };
   }
 
   public onAccountUpdate(callback: (account: any) => void) {

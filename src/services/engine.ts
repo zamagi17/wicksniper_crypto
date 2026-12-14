@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { ActivePosition, BotConfig, BtcTrendSnapshot, BtcTrendStatus, ClosedTrade, EngineStatus, GridLayer, MarketSnapshot, PendingSignalWatchlistItem, PlannedSimLayer, PostExitSnapshot, ScheduleStatus, SmartMoneyConfig, SmartMoneyFlowStatus, SmartMoneySignal, SpikeAlert, SpikeSimResult, SymbolAnalysisResult, TradingScheduleConfig, DailySnapshot, CoinPerformanceRecord } from '../types';
+import { ActivePosition, BotConfig, BtcTrendSnapshot, BtcTrendStatus, ClosedTrade, EngineStatus, GridLayer, MarketSnapshot, PendingSignalWatchlistItem, PlannedSimLayer, PostExitSnapshot, ScheduleStatus, SmartMoneyConfig, SmartMoneyFlowStatus, SmartMoneySignal, SpikeAlert, SpikeFilterCheck, SpikeSimResult, SymbolAnalysisResult, TradingScheduleConfig, DailySnapshot, CoinPerformanceRecord } from '../types';
 import { binanceFutures } from './binance';
 import { SpikeScanner } from './scanner';
 import { SmartMoneyScanner } from './smartMoneyScanner';
@@ -173,6 +173,8 @@ export class WickSniperEngine {
   private configListeners: ((config: BotConfig) => void)[] = [];
   private lastSyncedConfigJson: string = '';
   private tickInterval: NodeJS.Timeout | null = null;
+  private disposers: (() => void)[] = [];
+  private isDisposed: boolean = false;
   private realBalance: number = 0;
   private liveAvailableBalance: number = 0;
   private lastWeightWarnAt: number = 0;
@@ -385,10 +387,6 @@ export class WickSniperEngine {
         minRsiCooldownMinutes: 10,
         maxRsi1m: 0,
         maxRsiCooldownMinutes: 10,
-        smartTraderFilterEnabled: true,
-        smartTraderMinLongPct: 55,
-        smartTraderBlockIfUnavailable: true,
-        smartTraderCooldownMinutes: 5,
         minVolRatio: 0,
         minVolRatioCooldownMinutes: 5,
         maxVolRatio: 20,
@@ -637,20 +635,23 @@ export class WickSniperEngine {
       });
     });
 
-    binanceFutures.onTickers((tickers: any[]) => {
-      userLogContext.run(this.userId, () => {
-        this.smartMoneyScanner.setPrices(tickers);
-        this.onPriceTick(tickers);
-      });
-    });
-
-    binanceFutures.onOrderTradeUpdate((order: any) => {
-      userLogContext.run(this.userId, () => {
-        this.handleUserOrderTradeUpdate(order).catch((err: any) => {
-          logger.log('ERROR', `❌ [USER DATA STREAM HANDLER ERROR] ${err?.message || err}`);
+    this.disposers.push(
+      binanceFutures.onTickers((tickers: any[]) => {
+        if (this.isDisposed) return;
+        userLogContext.run(this.userId, () => {
+          this.smartMoneyScanner.setPrices(tickers);
+          this.onPriceTick(tickers);
         });
-      });
-    });
+      }),
+      binanceFutures.onOrderTradeUpdate((order: any) => {
+        if (this.isDisposed) return;
+        userLogContext.run(this.userId, () => {
+          this.handleUserOrderTradeUpdate(order).catch((err: any) => {
+            logger.log('ERROR', `❌ [USER DATA STREAM HANDLER ERROR] ${err?.message || err}`);
+          });
+        });
+      })
+    );
   }
 
   private auditOrderEvent(symbol: string, event: string, details: Record<string, any> = {}) {
@@ -962,6 +963,23 @@ export class WickSniperEngine {
     });
   }
 
+  public dispose() {
+    this.isDisposed = true;
+    this.isRunning = false;
+    this.scanner.stop();
+    this.smartMoneyScanner.stop();
+    if (this.tickInterval) {
+      clearInterval(this.tickInterval);
+      this.tickInterval = null;
+    }
+    for (const off of this.disposers) {
+      try { off(); } catch {}
+    }
+    this.disposers = [];
+    this.statusListeners = [];
+    this.configListeners = [];
+  }
+
   /**
    * Mencatat spike yang ditolak/dilewati filter dan menginisialisasi simulasi pelacakan pergerakan harga
    */
@@ -1080,34 +1098,16 @@ export class WickSniperEngine {
       return; // Anti-Martingale wajib LONG; abaikan sinyal Exhaustion Reversal SHORT
     }
     const defaultSide: 'SHORT' | 'LONG' = isAntiMartingaleLong ? 'LONG' : 'SHORT';
+    const symbol = alert.symbol;
+    const priceChange24h = alert.priceChange24hPct ?? this.scanner.getTickerStats(symbol)?.change24hPct ?? 0;
+    alert.priceChange24hPct = priceChange24h;
 
-    // Evaluasi Ambang Batas Dynamic Spike (Weekend 2.5% vs Weekday 2.3% WIB) khusus Anti-Martingale
-    if (isAntiMartingaleLong) {
-      const amSpike = this.getAntiMartingaleSpikeThreshold(alert.timestamp || Date.now());
-      if (alert.surgePct < amSpike.threshold) {
-        const reason = `Lonjakan +${alert.surgePct.toFixed(2)}% di bawah batas pemicu Anti-Martingale (+${amSpike.threshold}% ${amSpike.periodName} WIB)`;
-        logger.log(
-          'INFO',
-          `🛡️ [DYNAMIC SPIKE SKIP] ${alert.symbol}: ${reason}.`,
-          alert.symbol
-        );
-        this.recordSkippedSpike(alert, reason, defaultSide);
-        return;
-      }
-    }
-    if (!alert.isExhaustion && this.config.triggerStrategy === 'HYBRID') {
-      const sm = await binanceFutures.getSmartMoneyMetrics(alert.symbol, this.config.smartMoney?.period || '5m');
-      if (sm && sm.whaleShortRatio < (this.config.smartMoney?.thresholdShortRatio || 0.55)) {
-        logger.log('INFO', `🛡️ [HYBRID SKIP] ${alert.symbol}: Lonjakan dibatalkan karena Smart Money tidak Short (${(sm.whaleShortRatio * 100).toFixed(1)}%).`, alert.symbol);
-        this.recordSkippedSpike(alert, `Hybrid Filter: Whale Short hanya ${(sm.whaleShortRatio * 100).toFixed(1)}%`, defaultSide);
-        return;
-      }
-    }
     this.spikesDetectedToday++;
     this.totalSpikesCount++;
-    alert.paramsSnapshot ??= this.captureParamsSnapshot();
-
-    const symbol = alert.symbol;
+    alert.paramsSnapshot = {
+      ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
+      priceChange24hPct: priceChange24h,
+    };
 
     // Proteksi Jadwal Operasional (Prime Time Saja)
     const scheduleCheck = this.isWithinTradingSchedule();
@@ -1126,36 +1126,6 @@ export class WickSniperEngine {
     if (this.scanner.isCoolingDown(symbol)) {
       const reason = `Koin ${symbol} masih dalam masa jeda cooldown antar trade`;
       logger.log('INFO', `⏳ [COOLDOWN SKIP] Lonjakan pada ${symbol} diabaikan karena masih dalam masa cooldown.`, symbol);
-      this.recordSkippedSpike(alert, reason, defaultSide);
-      return;
-    }
-
-    // Filter Perubahan Harga 24 Jam Asimetris (Batas Atas & Batas Bawah untuk Wick Sniper SHORT & Anti-Martingale LONG)
-    const max24hChangePct = this.config.scanner?.max24hChangePct ?? 0;
-    const rawMin24hChangePct = this.config.scanner?.min24hChangePct ?? 0;
-    const min24hChangePct = rawMin24hChangePct > 0 ? -rawMin24hChangePct : rawMin24hChangePct;
-    const priceChange24h = alert.priceChange24hPct ?? this.scanner.getTickerStats(symbol)?.change24hPct ?? 0;
-    if (max24hChangePct > 0 && priceChange24h > max24hChangePct) {
-      const cooldownMins = this.config.scanner?.cooldownMinutes || 10;
-      this.scanner.setCooldown(symbol, cooldownMins);
-      const reason = `Perubahan 24 jam (${priceChange24h >= 0 ? '+' : ''}${priceChange24h.toFixed(1)}%) melebihi batas atas (+${max24hChangePct}%)`;
-      logger.log(
-        'WARN',
-        `🛡️ [MAX 24H SKIP] ${symbol} (+${alert.surgePct.toFixed(2)}% dalam ${alert.lookbackSeconds}s): Dilewati karena ${reason}. Menghindari monster pump parabolik (cooldown ${cooldownMins}m).`,
-        symbol
-      );
-      this.recordSkippedSpike(alert, reason, defaultSide);
-      return;
-    }
-    if (min24hChangePct < 0 && priceChange24h < min24hChangePct) {
-      const cooldownMins = this.config.scanner?.cooldownMinutes || 10;
-      this.scanner.setCooldown(symbol, cooldownMins);
-      const reason = `Perubahan 24 jam (${priceChange24h.toFixed(1)}%) di bawah batas bawah (${min24hChangePct}%)`;
-      logger.log(
-        'WARN',
-        `🛡️ [MIN 24H SKIP] ${symbol} (+${alert.surgePct.toFixed(2)}% dalam ${alert.lookbackSeconds}s): Dilewati karena ${reason}. Menghindari koin dump ekstrem / risiko squeeze (cooldown ${cooldownMins}m).`,
-        symbol
-      );
       this.recordSkippedSpike(alert, reason, defaultSide);
       return;
     }
@@ -1251,103 +1221,103 @@ export class WickSniperEngine {
         }
       }
 
-      // Filter Penolakan Bawah Ekstrem (Bottom Rejection / Sweep) khusus SHORT (dilewati pada mode Anti-Martingale LONG)
-      if (!alert.isExhaustion && !isAntiMartingaleLong && this.config.scanner?.skipBottomRejectionEnabled) {
-        try {
-          const client = await binanceFutures.getHttpClient();
-          const klineRes = await client.get('/fapi/v1/klines', {
-            params: { symbol, interval: '1m', limit: 3 },
-            timeout: 700,
-          });
-          if (Array.isArray(klineRes.data) && klineRes.data.length >= 2) {
-            // Periksa candle 1m sebelumnya DAN candle 1m yang sedang berjalan (live bar)
-            const candlesToCheck = klineRes.data.slice(-2);
-            const minRange = this.config.scanner.bottomRejectionMinRangePct ?? 1.5;
-            const wickRatio = this.config.scanner.bottomRejectionWickRatio ?? 2.0;
+      const scannerCfg = this.config.scanner;
+      const defaultCooldownMins = scannerCfg?.cooldownMinutes || 10;
+      const checkBottomSweep = !alert.isExhaustion && !isAntiMartingaleLong && !!scannerCfg?.skipBottomRejectionEnabled;
+      const checkHybridSm = !alert.isExhaustion && this.config.triggerStrategy === 'HYBRID';
+      const checkEmaPre = !alert.isExhaustion && !isAntiMartingaleLong && !!scannerCfg?.emaTrendFilterEnabled && alert.surgePct > 0;
+      const checkTradeGap = scannerCfg?.tradeGapFilterEnabled !== false;
+      const checkLiveSpread = this.config.tradingMode === 'LIVE' && (scannerCfg?.maxSpreadPct ?? 0) > 0;
 
-            for (let i = 0; i < candlesToCheck.length; i++) {
-              const k = candlesToCheck[i];
-              const candle: Candle = {
-                openTime: k[0],
-                open: parseFloat(k[1]),
-                high: parseFloat(k[2]),
-                low: parseFloat(k[3]),
-                close: parseFloat(k[4]),
-                volume: parseFloat(k[5]),
-                closeTime: k[6],
-                tradesCount: k[8] ? parseInt(k[8]) : 0,
-              };
-
-              if (isBottomRejectionCandle(candle, minRange, wickRatio, 1.0)) {
-                const rangePct = (((candle.high - candle.low) / candle.low) * 100).toFixed(1);
-                const bouncePct = (((candle.close - candle.low) / candle.low) * 100).toFixed(1);
-                const rawBody = Math.abs(candle.close - candle.open);
-                const lowerWick = Math.min(candle.open, candle.close) - candle.low;
-                const ratioStr = rawBody > 0 ? (lowerWick / rawBody).toFixed(1) + 'x' : 'Ekor Penuh';
-                const barLabel = i === candlesToCheck.length - 1 ? 'candle 1m berjalan (live)' : 'candle 1m sebelumnya';
-
-                const reason = `V-Reversal / Bottom Sweep pada ${barLabel} (Palung $${formatCryptoPrice(candle.low)} ➜ Pantul +${bouncePct}% | Rentang: ${rangePct}%)`;
-                const sweepCooldownMins = this.config.scanner.cooldownMinutes || 10;
-                this.scanner.setCooldown(symbol, sweepCooldownMins);
-                logger.log(
-                  'INFO',
-                  `🛡️ [BOTTOM REJECTION SKIP] ${symbol}: Melewatkan SHORT! Terdeteksi V-Reversal / sweep pada ${barLabel} (Palung $${formatCryptoPrice(candle.low)} ➜ Pantulan +${bouncePct}% ke $${formatCryptoPrice(candle.close)} | Rasio ekor: ${ratioStr} | Rentang: ${rangePct}%). Diistirahatkan ${sweepCooldownMins}m agar tidak terseret roket pantulan.`,
-                  symbol
-                );
-                this.recordSkippedSpike(alert, reason);
-                return;
+      // Evaluasi seluruh data indikator & filter pasar secara paralel agar cepat dan seluruh parameter teraudit lengkap (anti false-analisa)
+      const [
+        initialIndicators,
+        bottomSweepInfo,
+        hybridSmMetrics,
+        emaTrendRes,
+        recentTradesRes,
+        spreadRes,
+      ] = await Promise.all([
+        this.fetchMarketIndicators(symbol, alert.currentPrice).catch((e: any) => {
+          logger.log('INFO', `[INDICATOR CHECK] Lewati cek indikator cepat ${symbol}: ${e.message}`);
+          return null;
+        }),
+        checkBottomSweep
+          ? (async () => {
+              try {
+                const client = await binanceFutures.getHttpClient();
+                const klineRes = await client.get('/fapi/v1/klines', {
+                  params: { symbol, interval: '1m', limit: 3 },
+                  timeout: 900,
+                });
+                if (Array.isArray(klineRes.data) && klineRes.data.length >= 2) {
+                  const candlesToCheck = klineRes.data.slice(-2);
+                  const minRange = scannerCfg.bottomRejectionMinRangePct ?? 1.5;
+                  const wickRatio = scannerCfg.bottomRejectionWickRatio ?? 2.0;
+                  for (let i = 0; i < candlesToCheck.length; i++) {
+                    const k = candlesToCheck[i];
+                    const candle: Candle = {
+                      openTime: k[0],
+                      open: parseFloat(k[1]),
+                      high: parseFloat(k[2]),
+                      low: parseFloat(k[3]),
+                      close: parseFloat(k[4]),
+                      volume: parseFloat(k[5]),
+                      closeTime: k[6],
+                      tradesCount: k[8] ? parseInt(k[8]) : 0,
+                    };
+                    if (isBottomRejectionCandle(candle, minRange, wickRatio, 1.0)) {
+                      const rangePct = (((candle.high - candle.low) / candle.low) * 100).toFixed(1);
+                      const bouncePct = (((candle.close - candle.low) / candle.low) * 100).toFixed(1);
+                      const barLabel = i === candlesToCheck.length - 1 ? '1m live' : '1m prev';
+                      return {
+                        swept: true,
+                        actual: `V-Sweep ${barLabel} (+${bouncePct}%, range ${rangePct}%)`,
+                        detail: `V-Reversal / Bottom Sweep pada ${barLabel} (Palung $${formatCryptoPrice(candle.low)} ➜ Pantul +${bouncePct}% | Rentang: ${rangePct}%)`,
+                      };
+                    }
+                  }
+                }
+                return { swept: false, actual: 'Aman' };
+              } catch (e: any) {
+                logger.log('INFO', `[BOTTOM REJECTION FILTER] Lewati cek kline cepat ${symbol}: ${e.message}`);
+                return { swept: false, actual: 'N/A (Bypass)' };
               }
-            }
-          }
-        } catch (e: any) {
-          logger.log('INFO', `[BOTTOM REJECTION FILTER] Lewati cek kline cepat ${symbol}: ${e.message}`);
-        }
-      }
+            })()
+          : Promise.resolve(null),
+        checkHybridSm
+          ? binanceFutures.getSmartMoneyMetrics(symbol, this.config.smartMoney?.period || '5m').catch(() => null)
+          : Promise.resolve(null),
+        checkEmaPre
+          ? this.evaluateEmaTrend(symbol, alert.currentPrice).catch(() => ({ allowed: true, reason: 'Bypass error' }))
+          : Promise.resolve(null),
+        checkTradeGap
+          ? binanceFutures.getRecentTrades(symbol, 20).catch((e: any) => {
+              logger.log('INFO', `[TRADE GAP FILTER] Lewati cek trades ${symbol}: ${e.message}`);
+              return null;
+            })
+          : Promise.resolve(null),
+        checkLiveSpread
+          ? binanceFutures.getOrderbookSpread(symbol).catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
-      // Fetch indikator pasar (RSI 1m, Volume 1m, Funding Rate, OI) & Smart Trader Flow secara PARALEL (nol latency tambahan)
-      let indicators: any = null;
-      const smartTraderFilterOn = isAntiMartingaleLong && (this.config.scanner?.smartTraderFilterEnabled !== false);
-      const smartTraderMinLongPct = this.config.scanner?.smartTraderMinLongPct ?? 55;
-      const smartTraderBlockIfUnavailable = this.config.scanner?.smartTraderBlockIfUnavailable !== false;
-      const smartTraderCooldownMinutes = this.config.scanner?.smartTraderCooldownMinutes ?? 5;
-      const smPeriod = this.config.smartMoney?.period || '5m';
-      let preEntrySmFlowStatus: SmartMoneyFlowStatus | null = null;
-      try {
-        const [indRes, fastSmRes] = await Promise.all([
-          this.fetchMarketIndicators(symbol, alert.currentPrice).catch((e: any) => {
-            logger.log('INFO', `[INDICATOR CHECK] Lewati cek indikator cepat ${symbol}: ${e.message}`);
-            return null;
-          }),
-          isAntiMartingaleLong
-            ? binanceFutures.getFastSmartTraderMetrics(symbol, smPeriod).catch(() => null)
-            : Promise.resolve(null),
-        ]);
-        indicators = indRes;
-        if (fastSmRes) {
-          preEntrySmFlowStatus = this.buildPreEntrySmartMoneyFlowStatus(fastSmRes, smartTraderMinLongPct, alert.currentPrice);
-        }
-      } catch (e: any) {
-        logger.log('INFO', `[INDICATOR CHECK] Lewati cek indikator cepat ${symbol}: ${e.message}`);
-      }
+      let indicators: any = initialIndicators;
+      const minRsi1m = scannerCfg?.minRsi1m;
+      const scannerMaxRsi1m = scannerCfg?.maxRsi1m;
+      const hasMinRsi = minRsi1m !== undefined && minRsi1m > 0;
+      const hasMaxRsi = scannerMaxRsi1m !== undefined && scannerMaxRsi1m > 0;
 
-      alert.paramsSnapshot = {
-        ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
-        ...(preEntrySmFlowStatus ? { smartMoneyFlowStatus: preEntrySmFlowStatus } : {}),
-        marketSnapshot: {
-          rsi1m: indicators?.rsi1m,
-          volRatio: indicators?.volRatio,
-          vol1mUsdt: indicators?.vol1mUsdt,
-          avgVol1mUsdt: indicators?.avgVol1mUsdt,
-          fundingRatePct: indicators?.fundingRatePct,
-          openInterestUsdt: indicators?.openInterestUsdt,
-          capturedAt: Date.now(),
-        },
-      };
+      // Retry cepat 1x jika RSI 1m wajib diperiksa namun belum terhitung
+      if (!alert.isExhaustion && (hasMinRsi || hasMaxRsi) && (!indicators || indicators.rsi1m === undefined)) {
+        await new Promise((r) => setTimeout(r, 350));
+        indicators = await this.fetchMarketIndicators(symbol, alert.currentPrice).catch(() => indicators);
+      }
 
       const longCfg = this.config.momentumLong;
       const longMinVolRatio = longCfg?.minVolRatio ?? 4.0;
       const longMaxFunding = longCfg?.maxFundingRatePct ?? 0.05;
-      const longMinSurge = longCfg?.minSurgePct ?? (this.config.scanner.spikeMinPercent || 3.0);
+      const longMinSurge = longCfg?.minSurgePct ?? (scannerCfg.spikeMinPercent || 3.0);
       const btcTrend = this.getBtcTrendStatus();
       const btcAllowsLong = !btcTrend || btcTrend.canLong;
       const isMomentumLongCandidate = !alert.isExhaustion
@@ -1365,142 +1335,9 @@ export class WickSniperEngine {
         && indicators.rsi1m > maxRsi1m;
       const simulationSide: 'SHORT' | 'LONG' = (isMomentumLongCandidate || isAntiMartingaleLong) ? 'LONG' : 'SHORT';
 
-      // Filter Funding Rate Dua Sisi (Anti-Squeeze / Crowded Positioning untuk Wick Sniper SHORT & Anti-Martingale LONG)
-      const wickFundingEnabled = this.config.scanner?.fundingRateFilterEnabled !== false;
-      if (wickFundingEnabled && !isMomentumLongCandidate && indicators?.fundingRatePct !== undefined) {
-        const rawMinFr = this.config.scanner?.minFundingRatePct ?? -0.10;
-        const minFr = rawMinFr > 0 ? -rawMinFr : rawMinFr;
-        const maxFr = this.config.scanner?.maxFundingRatePct ?? 0;
-        const fr = indicators.fundingRatePct;
-        const cooldownMins = this.config.scanner?.cooldownMinutes || 10;
-
-        if (minFr < 0 && fr < minFr) {
-          this.scanner.setCooldown(symbol, cooldownMins);
-          const reason = `Funding Rate (${fr.toFixed(3)}%) di bawah batas bawah (${minFr.toFixed(2)}%) — anti crowded short / squeeze`;
-          logger.log('WARN', `🛡️ [FUNDING SKIP] ${symbol} (${simulationSide}): Dilewati karena ${reason} (cooldown ${cooldownMins}m).`, symbol);
-          this.recordSkippedSpike(alert, reason, simulationSide);
-          return;
-        }
-        if (maxFr > 0 && fr > maxFr) {
-          this.scanner.setCooldown(symbol, cooldownMins);
-          const reason = `Funding Rate (+${fr.toFixed(3)}%) melebihi batas atas (+${maxFr.toFixed(2)}%) — anti crowded long`;
-          logger.log('WARN', `🛡️ [FUNDING SKIP] ${symbol} (${simulationSide}): Dilewati karena ${reason} (cooldown ${cooldownMins}m).`, symbol);
-          this.recordSkippedSpike(alert, reason, simulationSide);
-          return;
-        }
-      }
-
-      // Proteksi Cooldown Pasca Macro Cut-Loss (Hanya aktif jika scanner.btcTrendFilterEnabled diaktifkan)
-      const scannerBtcFilterOn = this.config.scanner?.btcTrendFilterEnabled === true;
-      if (scannerBtcFilterOn && this.isMacroCutLossCoolingDown(simulationSide)) {
-        const remainingMinutes = this.getMacroCutLossRemainingMinutes(simulationSide);
-        const reason = `Macro Cooldown pasca Cut-Loss BTC (${simulationSide}) aktif (${remainingMinutes}m tersisa)`;
-        logger.log('INFO', `⏳ [MACRO COOLDOWN SKIP] Lonjakan pada ${symbol} (${simulationSide}) diabaikan: ${reason}.`, symbol);
-        this.recordSkippedSpike(alert, reason, simulationSide);
-        return;
-      }
-
-      // Filter Makro BTC (HANYA memblokir jika scanner.btcTrendFilterEnabled diaktifkan secara eksplisit).
-      if (scannerBtcFilterOn && !alert.isExhaustion && btcTrend && !isMomentumLongCandidate && (isAntiMartingaleLong ? !btcTrend.canLong : !btcTrend.canShort)) {
-        const cooldownMins = this.config.scanner.cooldownMinutes || 10;
-        this.scanner.setCooldown(symbol, cooldownMins);
-        this.recordSkippedSpike(alert, `BTC sedang ${btcTrend.trend} (${simulationSide} dilarang oleh BTC Macro Guard)`, simulationSide);
-        return;
-      }
-
-      if (!alert.isExhaustion && !isAntiMartingaleLong && this.config.scanner.emaTrendFilterEnabled && alert.surgePct > 0 && !isMomentumLongCandidate) {
-        const emaTrend = await this.evaluateEmaTrend(symbol, alert.currentPrice);
-        if (!emaTrend.allowed) {
-          const reason = `EMA Trend filter aktif: ${emaTrend.reason}`;
-          const cooldownMins = this.config.scanner.cooldownMinutes || 10;
-          this.scanner.setCooldown(symbol, cooldownMins);
-          logger.log('WARN', `🛡️ [EMA TREND SKIP] ${symbol}: ${emaTrend.reason}. Lonjakan dibatalkan agar tidak SHORT saat tren masih bullish (cooldown ${cooldownMins}m).`, symbol);
-          this.recordSkippedSpike(alert, reason, simulationSide);
-          return;
-        }
-      }
-
-      if (!alert.isExhaustion && this.config.scanner.tradeQualityScoringEnabled) {
-        const quality = await this.calculateTradeQualityScore(symbol, alert, indicators);
-        if (!quality.pass) {
-          const reason = `Trade Quality Score ${quality.score}/100 di bawah threshold ${this.config.scanner.tradeQualityThreshold ?? 60}`;
-          const cooldownMins = this.config.scanner.cooldownMinutes || 10;
-          this.scanner.setCooldown(symbol, cooldownMins);
-          logger.log('WARN', `🛡️ [TRADE QUALITY SKIP] ${symbol}: Score ${quality.score}/100 di bawah threshold ${this.config.scanner.tradeQualityThreshold ?? 60}. ${quality.reasons.join(' | ') || 'Sinyal terlalu lemah.'} (cooldown ${cooldownMins}m)`, symbol);
-          this.recordSkippedSpike(alert, reason, simulationSide);
-          return;
-        }
-      }
-
-      // Filter Maksimal Rasio Volume (Anti-Monster Breakout Whale / Berita) untuk SHORT (kecuali Exhaustion Sniper)
-      if (!alert.isExhaustion && !isMomentumLongCandidate && this.config.scanner?.maxVolRatio && this.config.scanner.maxVolRatio > 0) {
-        if (indicators && typeof indicators.volRatio === 'number' && indicators.volRatio > this.config.scanner.maxVolRatio) {
-          const reason = `Volume 1m melonjak ${indicators.volRatio}x (melebihi batas aman maks ${this.config.scanner.maxVolRatio}x)`;
-          const volCooldownMins = this.config.scanner.maxVolRatioCooldownMinutes ?? this.config.scanner.cooldownMinutes ?? 10;
-          this.scanner.setCooldown(symbol, volCooldownMins);
-          logger.log(
-            'WARN',
-            `🛡️ [MAX VOL RATIO SKIP] ${symbol} dilewati: Rasio volume 1m (${indicators.volRatio}x) melebihi batas aman maks (${this.config.scanner.maxVolRatio}x). Terdeteksi lonjakan volume breakout abnormal/whale (cooldown ${volCooldownMins}m).`,
-            symbol
-          );
-          this.recordSkippedSpike(alert, reason, simulationSide);
-          return;
-        }
-      }
-
-      // Filter Jeda Transaksi / Gap Tape (Anti Koin Sepi / Likuiditas Tipis)
-      if (this.config.scanner?.tradeGapFilterEnabled !== false) {
-        try {
-          const maxAllowedGapSec = this.config.scanner?.maxTradeGapSeconds ?? 10;
-          const trades = await binanceFutures.getRecentTrades(symbol, 20);
-          if (trades && trades.length > 0) {
-            trades.sort((a, b) => a.time - b.time);
-            const now = Date.now();
-            const latestTrade = trades[trades.length - 1];
-            const timeSinceLastTradeSec = Math.max(0, (now - latestTrade.time) / 1000);
-
-            let maxGapSec = timeSinceLastTradeSec;
-            for (let i = 1; i < trades.length; i++) {
-              const gap = (trades[i].time - trades[i - 1].time) / 1000;
-              if (gap > maxGapSec) {
-                maxGapSec = gap;
-              }
-            }
-
-            if (trades.length < 5 || maxGapSec >= maxAllowedGapSec) {
-              const gapDesc = trades.length < 5
-                ? `Hanya ada ${trades.length} transaksi di riwayat tape (pasar sepi)`
-                : `Jeda transaksi ${maxGapSec.toFixed(1)}s (batas maks ${maxAllowedGapSec}s)`;
-              const reason = `Koin sepi / jeda trade renggang: ${gapDesc}`;
-              const gapCooldownMins = this.config.scanner?.tradeGapCooldownMinutes ?? Math.min(this.config.scanner?.cooldownMinutes || 5, 5);
-              this.scanner.setCooldown(symbol, gapCooldownMins);
-              logger.log(
-                'WARN',
-                `🛡️ [TRADE GAP FILTER] Lonjakan ${symbol} dilewati: ${gapDesc}. Menghindari risiko koin sepi & slippage (cooldown ${gapCooldownMins}m).`,
-                symbol
-              );
-              this.recordSkippedSpike(alert, reason, simulationSide);
-              return;
-            }
-          }
-        } catch (e: any) {
-          logger.log('INFO', `[TRADE GAP FILTER] Lewati cek trades ${symbol}: ${e.message}`);
-        }
-      }
-
-      // Filter RSI 1m Minimum (Dilarang SHORT jika RSI 1m < batas aman) & Rasio Volume Breakout (Min / Maks)
-      // Catatan: Exhaustion Sniper secara sengaja mengabaikan filter RSI & Volume karena didesain khusus menangkap deviasi pucuk Top Gainer.
-      const minRsi1m = this.config.scanner?.minRsi1m;
-      const scannerMaxRsi1m = this.config.scanner?.maxRsi1m;
-      const minVolRatio = this.config.scanner?.minVolRatio;
-      const maxVolRatio = this.config.scanner?.maxVolRatio;
-      const hasMinRsi = minRsi1m !== undefined && minRsi1m > 0;
-      const hasMaxRsi = scannerMaxRsi1m !== undefined && scannerMaxRsi1m > 0;
-      const shouldCheckRsi = !alert.isExhaustion && !isMomentumLongCandidate && (hasMinRsi || hasMaxRsi);
-      const shouldCheckVolRatio = !alert.isExhaustion && !isMomentumLongCandidate && (
-        (minVolRatio !== undefined && minVolRatio > 0) ||
-        (maxVolRatio !== undefined && maxVolRatio > 0)
-      );
+      const qualityRes = (!alert.isExhaustion && scannerCfg?.tradeQualityScoringEnabled)
+        ? await this.calculateTradeQualityScore(symbol, alert, indicators)
+        : null;
 
       if (alert.isExhaustion) {
         logger.log(
@@ -1510,251 +1347,527 @@ export class WickSniperEngine {
         );
       }
 
-      if (shouldCheckRsi || shouldCheckVolRatio) {
-        try {
-          if (!indicators) indicators = await this.fetchMarketIndicators(symbol, alert.currentPrice);
+      // === SUSUN CHECKLIST AUDIT LENGKAP SELURUH FILTER ===
+      const filterChecks: SpikeFilterCheck[] = [];
+      const failedCooldowns: number[] = [];
 
-          // Jika RSI 1m wajib diperiksa namun belum terhitung (misal API Binance timeout), lakukan retry cepat sekali
-          if (shouldCheckRsi && indicators.rsi1m === undefined) {
-            await new Promise((r) => setTimeout(r, 350));
-            indicators = await this.fetchMarketIndicators(symbol, alert.currentPrice);
-          }
-
-          // Fail-Safe Cek: Jika filter RSI 1m aktif namun RSI 1m tetap undefined, tolak entry demi keselamatan
-          if (shouldCheckRsi && indicators.rsi1m === undefined) {
-            const rsiDesc = [hasMinRsi ? `Min ${minRsi1m}` : '', hasMaxRsi ? `Max ${scannerMaxRsi1m}` : ''].filter(Boolean).join(' / ');
-            const reason = `RSI 1m tidak dapat dihitung/ditemukan dari Binance. Menghindari blind entry tanpa konfirmasi batas RSI aman (${rsiDesc})`;
-            const rsiCooldown = 3;
-            this.scanner.setCooldown(symbol, rsiCooldown);
-            logger.log(
-              'WARN',
-              `🛡️ [RSI CHECK SKIP] ${symbol}: Lonjakan (+${alert.surgePct}%) dilewati karena RSI 1m tidak ditemukan dari Binance (proteksi blind entry aktif, cooldown ${rsiCooldown}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-
-          // Cek 1a: Filter RSI 1m Minimum (Mencegah entry prematur jika RSI 1m belum mencapai batas minimum)
-          if (shouldCheckRsi && hasMinRsi && indicators.rsi1m !== undefined && indicators.rsi1m < minRsi1m!) {
-            const sideText = isAntiMartingaleLong ? 'LONG (Anti-Martingale)' : 'SHORT';
-            const reason = `RSI 1m (${indicators.rsi1m.toFixed(1)}) di bawah batas aman (${minRsi1m}) untuk ${sideText}`;
-            const rsiCooldown = this.config.scanner?.minRsiCooldownMinutes ?? this.config.scanner?.cooldownMinutes ?? 10;
-            this.scanner.setCooldown(symbol, rsiCooldown);
-            logger.log(
-              'WARN',
-              `🛡️ [MIN RSI SKIP] ${symbol}: Lonjakan (+${alert.surgePct}%) dilewati karena RSI 1m (${indicators.rsi1m.toFixed(1)}) < batas aman (${minRsi1m}) untuk ${sideText} (cooldown ${rsiCooldown}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-
-          // Cek 1b: Filter RSI 1m Maksimum (Mencegah entry di pucuk overbought/parabolic spike, terutama Anti-Martingale LONG)
-          if (shouldCheckRsi && hasMaxRsi && indicators.rsi1m !== undefined && indicators.rsi1m > scannerMaxRsi1m!) {
-            const sideText = isAntiMartingaleLong ? 'LONG (Anti-Martingale)' : 'SHORT';
-            const reason = `RSI 1m (${indicators.rsi1m.toFixed(1)}) melebihi batas maksimum (${scannerMaxRsi1m}) untuk ${sideText}`;
-            const rsiCooldown = this.config.scanner?.maxRsiCooldownMinutes ?? this.config.scanner?.cooldownMinutes ?? 10;
-            this.scanner.setCooldown(symbol, rsiCooldown);
-            logger.log(
-              'WARN',
-              `🛡️ [MAX RSI SKIP] ${symbol}: Lonjakan (+${alert.surgePct}%) dilewati karena RSI 1m (${indicators.rsi1m.toFixed(1)}) > batas maks (${scannerMaxRsi1m}) untuk ${sideText} (cooldown ${rsiCooldown}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-
-          // Cek 2: Filter Minimal Rasio Volume (Mencegah SHORT pada lonjakan volume sepi/kering/illiquid)
-          if (shouldCheckVolRatio && minVolRatio !== undefined && minVolRatio > 0 && indicators.volRatio !== undefined && indicators.volRatio < minVolRatio) {
-            const reason = `Rasio volume 1m (${indicators.volRatio.toFixed(1)}x) di bawah batas aman min (${minVolRatio}x normal)`;
-            const volCooldown = this.config.scanner?.minVolRatioCooldownMinutes ?? this.config.scanner?.cooldownMinutes ?? 5;
-            this.scanner.setCooldown(symbol, volCooldown);
-            logger.log(
-              'WARN',
-              `🛡️ [MIN VOL SKIP] ${symbol}: Lonjakan (+${alert.surgePct}%) dilewati karena volume 1m (${indicators.volRatio.toFixed(1)}x rata-rata) < batas min (${minVolRatio}x). Menghindari pump volume tipis/illiquid (cooldown ${volCooldown}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-
-          // Cek 3: Filter Maksimal Rasio Volume Breakout (Mencegah menghadang breakout volume masif)
-          if (shouldCheckVolRatio && maxVolRatio !== undefined && maxVolRatio > 0 && indicators.volRatio !== undefined && indicators.volRatio > maxVolRatio) {
-            const reason = `Rasio volume 1m (${indicators.volRatio.toFixed(1)}x) melebihi batas breakout maks (${maxVolRatio}x normal)`;
-            const volCooldown = this.config.scanner?.maxVolRatioCooldownMinutes ?? this.config.scanner?.cooldownMinutes ?? 10;
-            this.scanner.setCooldown(symbol, volCooldown);
-            logger.log(
-              'WARN',
-              `🛡️ [MAX VOL BREAKOUT SKIP] ${symbol}: Lonjakan (+${alert.surgePct}%) dilewati karena volume 1m (${indicators.volRatio.toFixed(1)}x rata-rata) melampaui batas (${maxVolRatio}x). Menghindari roket breakout volume masif (cooldown ${volCooldown}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-        } catch (e: any) {
-          logger.log('INFO', `[INDICATOR FILTER] Lewati cek indikator ${symbol}: ${e.message}`);
-          if (shouldCheckRsi) {
-            const reason = `Gagal verifikasi RSI 1m: ${e.message}. Menghindari blind entry.`;
-            this.scanner.setCooldown(symbol, 3);
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-        }
+      // 1. Spike Threshold (Manual vs Dynamic WIB Anti-Martingale)
+      if (alert.isExhaustion) {
+        filterChecks.push({
+          key: 'spike',
+          label: 'Spike / Exhaustion',
+          enabled: true,
+          passed: true,
+          actual: `+${alert.surgePct.toFixed(2)}%`,
+          threshold: 'Top Gainer Exhaustion',
+        });
+      } else if (isAntiMartingaleLong) {
+        const amSpike = this.getAntiMartingaleSpikeThreshold(alert.timestamp || Date.now());
+        const passSpike = alert.surgePct >= amSpike.threshold;
+        filterChecks.push({
+          key: 'spike',
+          label: 'Dynamic Spike WIB',
+          enabled: true,
+          passed: passSpike,
+          actual: `+${alert.surgePct.toFixed(2)}%`,
+          threshold: `≥ +${amSpike.threshold}% (${amSpike.periodName} WIB)`,
+        });
+      } else {
+        const minSpk = scannerCfg?.spikeMinPercent ?? 2.0;
+        filterChecks.push({
+          key: 'spike',
+          label: 'Spike Trigger',
+          enabled: true,
+          passed: alert.surgePct >= minSpk,
+          actual: `+${alert.surgePct.toFixed(2)}%`,
+          threshold: `≥ +${minSpk}%`,
+        });
       }
 
-      // Hard Filter Smart Trader Flow (Pre-Entry Gate khusus WICK_SNIPER_ANTI_MARTINGALE LONG sebelum Layer 0)
-      if (isAntiMartingaleLong && smartTraderFilterOn) {
-        if (!preEntrySmFlowStatus) {
-          if (smartTraderBlockIfUnavailable) {
-            const reason = `Smart Trader Flow tidak tersedia / gagal diambil (Blokir Keamanan Aktif)`;
-            this.scanner.setCooldown(symbol, smartTraderCooldownMinutes);
-            logger.log(
-              'WARN',
-              `⛔ [${symbol}] Skip LONG: Data Smart Trader tidak tersedia/gagal fetch dari Binance (cooldown ${smartTraderCooldownMinutes}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-        } else {
-          const stLongPct = (preEntrySmFlowStatus.smartTraderLongRatio ?? 0) * 100;
-          const stShortPct = (preEntrySmFlowStatus.smartTraderShortRatio ?? 0) * 100;
-          if (preEntrySmFlowStatus.reversalDetected === true) {
-            const reason = `Smart Trader berbalik arah SHORT (${stShortPct.toFixed(0)}% S / ${stLongPct.toFixed(0)}% L)`;
-            this.scanner.setCooldown(symbol, smartTraderCooldownMinutes);
-            logger.log(
-              'WARN',
-              `⛔ [${symbol}] Skip LONG: Smart Trader berbalik arah ke SHORT (${stShortPct.toFixed(0)}% S / ${stLongPct.toFixed(0)}% L, cooldown ${smartTraderCooldownMinutes}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-          if (stLongPct < smartTraderMinLongPct) {
-            const reason = `Smart Trader tidak searah (Long: ${stLongPct.toFixed(0)}% < Min ${smartTraderMinLongPct}%)`;
-            this.scanner.setCooldown(symbol, smartTraderCooldownMinutes);
-            logger.log(
-              'WARN',
-              `⛔ [${symbol}] Skip LONG: Smart Trader tidak searah (Long: ${stLongPct.toFixed(0)}% < Min ${smartTraderMinLongPct}%, cooldown ${smartTraderCooldownMinutes}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-        }
+      // 2. Perubahan Harga 24 Jam (Asimetris Min & Max)
+      const max24hChangePct = scannerCfg?.max24hChangePct ?? 0;
+      const rawMin24hChangePct = scannerCfg?.min24hChangePct ?? 0;
+      const min24hChangePct = rawMin24hChangePct > 0 ? -rawMin24hChangePct : rawMin24hChangePct;
+      const has24hFilter = max24hChangePct > 0 || min24hChangePct < 0;
+      const failMax24h = max24hChangePct > 0 && priceChange24h > max24hChangePct;
+      const failMin24h = min24hChangePct < 0 && priceChange24h < min24hChangePct;
+      const pass24h = !failMax24h && !failMin24h;
+      const actual24hStr = `${priceChange24h >= 0 ? '+' : ''}${priceChange24h.toFixed(1)}%`;
+      const thresh24hStr = max24hChangePct > 0 && min24hChangePct < 0
+        ? `${min24hChangePct}% s/d +${max24hChangePct}%`
+        : min24hChangePct < 0
+          ? `≥ ${min24hChangePct}%`
+          : max24hChangePct > 0
+            ? `≤ +${max24hChangePct}%`
+            : 'Nonaktif';
+      if (!pass24h) failedCooldowns.push(defaultCooldownMins);
+      filterChecks.push({
+        key: 'change24h',
+        label: '24h Change',
+        enabled: has24hFilter,
+        passed: pass24h,
+        actual: actual24hStr,
+        threshold: thresh24hStr,
+        reason: !pass24h
+          ? (failMin24h ? `Turun ${actual24hStr} < batas bawah ${min24hChangePct}%` : `Naik ${actual24hStr} > batas atas +${max24hChangePct}%`)
+          : undefined,
+      });
+
+      // 3. Funding Rate (Anti-Squeeze / Crowded Positioning)
+      const fr = indicators?.fundingRatePct;
+      const actualFrStr = fr !== undefined ? `${fr >= 0 ? '+' : ''}${fr.toFixed(3)}%` : 'N/A';
+      if (isMomentumLongCandidate) {
+        const passLongFr = fr === undefined || fr <= longMaxFunding;
+        filterChecks.push({
+          key: 'fundingRate',
+          label: 'Funding Rate',
+          enabled: true,
+          passed: passLongFr,
+          actual: actualFrStr,
+          threshold: `≤ +${longMaxFunding.toFixed(2)}%`,
+        });
+      } else {
+        const wickFundingEnabled = scannerCfg?.fundingRateFilterEnabled !== false;
+        const rawMinFr = scannerCfg?.minFundingRatePct ?? -0.10;
+        const minFr = rawMinFr > 0 ? -rawMinFr : rawMinFr;
+        const maxFr = scannerCfg?.maxFundingRatePct ?? 0;
+        const hasFrFilter = wickFundingEnabled && (minFr < 0 || maxFr > 0);
+        const failMinFr = hasFrFilter && fr !== undefined && minFr < 0 && fr < minFr;
+        const failMaxFr = hasFrFilter && fr !== undefined && maxFr > 0 && fr > maxFr;
+        const passFr = !failMinFr && !failMaxFr;
+        const threshFrStr = !hasFrFilter
+          ? 'Nonaktif'
+          : (minFr < 0 && maxFr > 0
+              ? `${minFr.toFixed(2)}% s/d +${maxFr.toFixed(2)}%`
+              : minFr < 0
+                ? `≥ ${minFr.toFixed(2)}%`
+                : `≤ +${maxFr.toFixed(2)}%`);
+        if (!passFr) failedCooldowns.push(defaultCooldownMins);
+        filterChecks.push({
+          key: 'fundingRate',
+          label: 'Funding Rate',
+          enabled: hasFrFilter,
+          passed: passFr,
+          actual: actualFrStr,
+          threshold: threshFrStr,
+          reason: !passFr
+            ? (failMinFr ? `FR ${actualFrStr} < ${minFr.toFixed(2)}% (crowded short)` : `FR ${actualFrStr} > +${maxFr.toFixed(2)}% (crowded long)`)
+            : undefined,
+        });
       }
 
-      // Filter Konfirmasi Ekor Atas / Pullback Mikro (Mencegah Monster Pump Runaway untuk SHORT; dilewati pada Anti-Martingale LONG)
-      let confirmedEntryPrice = alert.currentPrice;
-      if (!alert.isExhaustion && !isAntiMartingaleLong && this.config.scanner?.upperWickPullbackEnabled) {
-        const minPullbackPct = this.config.scanner.upperWickPullbackMinPct ?? 0.3;
-        const maxWaitSec = this.config.scanner.upperWickPullbackMaxWaitSeconds ?? 5;
-        const waitStartTime = Date.now();
-        const deadline = waitStartTime + maxWaitSec * 1000;
-        let peakPrice = alert.currentPrice;
-        let isConfirmed = false;
-        let pullbackTicks = 0;
-        let lastLoggedSec = 0;
+      // 4. Rasio Volume 1m (Min & Max Breakout)
+      const vr = indicators?.volRatio;
+      const actualVrStr = vr !== undefined ? `${vr.toFixed(1)}x` : 'N/A';
+      if (alert.isExhaustion) {
+        filterChecks.push({
+          key: 'volRatio',
+          label: 'Vol Ratio 1m',
+          enabled: false,
+          passed: true,
+          actual: actualVrStr,
+          threshold: 'Bypass (Exhaustion)',
+        });
+      } else if (isMomentumLongCandidate) {
+        filterChecks.push({
+          key: 'volRatio',
+          label: 'Vol Ratio 1m',
+          enabled: true,
+          passed: vr !== undefined && vr >= longMinVolRatio,
+          actual: actualVrStr,
+          threshold: `≥ ${longMinVolRatio}x`,
+        });
+      } else {
+        const minVol = scannerCfg?.minVolRatio ?? 0;
+        const maxVol = scannerCfg?.maxVolRatio ?? 0;
+        const hasVolFilter = minVol > 0 || maxVol > 0;
+        const failMinVol = minVol > 0 && vr !== undefined && vr < minVol;
+        const failMaxVol = maxVol > 0 && vr !== undefined && vr > maxVol;
+        const passVol = !failMinVol && !failMaxVol;
+        const threshVolStr = !hasVolFilter
+          ? 'Nonaktif'
+          : (minVol > 0 && maxVol > 0 ? `${minVol}x – ${maxVol}x` : minVol > 0 ? `≥ ${minVol}x` : `≤ ${maxVol}x`);
+        if (failMinVol) failedCooldowns.push(scannerCfg?.minVolRatioCooldownMinutes ?? defaultCooldownMins ?? 5);
+        if (failMaxVol) failedCooldowns.push(scannerCfg?.maxVolRatioCooldownMinutes ?? defaultCooldownMins ?? 10);
+        filterChecks.push({
+          key: 'volRatio',
+          label: 'Vol Ratio 1m',
+          enabled: hasVolFilter,
+          passed: passVol,
+          actual: actualVrStr,
+          threshold: threshVolStr,
+          reason: !passVol
+            ? (failMinVol ? `Volume tipis ${actualVrStr} < ${minVol}x` : `Breakout volume ${actualVrStr} > ${maxVol}x`)
+            : undefined,
+        });
+      }
 
-        logger.log(
-          'INFO',
-          `⏳ [UPPER WICK WAIT] ${symbol}: Menunggu konfirmasi ekor atas (pullback min ${minPullbackPct}% dari puncak) maks ${maxWaitSec}s...`,
-          symbol
-        );
+      // 5. RSI 1m (Min & Max)
+      const rsiVal = indicators?.rsi1m;
+      const actualRsiStr = rsiVal !== undefined ? rsiVal.toFixed(1) : 'N/A';
+      if (alert.isExhaustion) {
+        filterChecks.push({
+          key: 'rsi1m',
+          label: 'RSI 1m',
+          enabled: false,
+          passed: true,
+          actual: actualRsiStr,
+          threshold: 'Bypass (Exhaustion)',
+        });
+      } else if (isMomentumLongCandidate) {
+        const enLongRsi = longCfg?.maxRsiFilterEnabled === true;
+        const passLongRsi = !isRsiOverextended;
+        if (!passLongRsi) failedCooldowns.push(longCfg?.cooldownMinutes ?? defaultCooldownMins);
+        filterChecks.push({
+          key: 'rsi1m',
+          label: 'RSI 1m (Long)',
+          enabled: enLongRsi,
+          passed: passLongRsi,
+          actual: actualRsiStr,
+          threshold: enLongRsi ? `≤ ${maxRsi1m}` : 'Nonaktif',
+          reason: !passLongRsi ? `RSI 1m ${actualRsiStr} > maks ${maxRsi1m}` : undefined,
+        });
+      } else {
+        const enRsi = hasMinRsi || hasMaxRsi;
+        const threshRsiStr = !enRsi
+          ? 'Nonaktif'
+          : (hasMinRsi && hasMaxRsi ? `${minRsi1m} – ${scannerMaxRsi1m}` : hasMinRsi ? `≥ ${minRsi1m}` : `≤ ${scannerMaxRsi1m}`);
+        let passRsi = true;
+        let rsiReason: string | undefined;
+        if (enRsi && rsiVal === undefined) {
+          passRsi = false;
+          rsiReason = 'RSI 1m gagal dihitung (proteksi blind entry)';
+          failedCooldowns.push(3);
+        } else if (enRsi && hasMinRsi && rsiVal! < minRsi1m!) {
+          passRsi = false;
+          rsiReason = `RSI 1m ${actualRsiStr} < min ${minRsi1m}`;
+          failedCooldowns.push(scannerCfg?.minRsiCooldownMinutes ?? defaultCooldownMins);
+        } else if (enRsi && hasMaxRsi && rsiVal! > scannerMaxRsi1m!) {
+          passRsi = false;
+          rsiReason = `RSI 1m ${actualRsiStr} > maks ${scannerMaxRsi1m}`;
+          failedCooldowns.push(scannerCfg?.maxRsiCooldownMinutes ?? defaultCooldownMins);
+        }
+        filterChecks.push({
+          key: 'rsi1m',
+          label: 'RSI 1m',
+          enabled: enRsi,
+          passed: passRsi,
+          actual: actualRsiStr,
+          threshold: threshRsiStr,
+          reason: rsiReason,
+        });
+      }
 
-        while (Date.now() < deadline) {
-          const livePrice = this.scanner.getCurrentPrice(symbol);
-          const currentElapsedSec = Math.min(maxWaitSec, Math.floor((Date.now() - waitStartTime) / 1000) + 1);
-
-          if (livePrice > peakPrice) {
-            peakPrice = livePrice; // Pompa masih berlangsung, perbarui puncak
-            pullbackTicks = 0;
-          } else if (livePrice > 0 && livePrice <= peakPrice * (1 - minPullbackPct / 100)) {
-            pullbackTicks++;
-            // Tunggu konfirmasi bertahan setidaknya 2 tick polling (~300ms) untuk memastikan bukan noise/flick sesaat
-            if (pullbackTicks >= 2) {
-              const actualPullbackPct = (((peakPrice - livePrice) / peakPrice) * 100).toFixed(2);
-              isConfirmed = true;
-              confirmedEntryPrice = livePrice;
-              logger.log(
-                'SNIPER',
-                `🎯 [UPPER WICK CONFIRMED ${currentElapsedSec}/${maxWaitSec}s] ${symbol}: Pullback valid (-${actualPullbackPct}%) dari puncak $${formatCryptoPrice(peakPrice)} ke $${formatCryptoPrice(livePrice)}.`,
-                symbol
-              );
-              break;
-            }
+      // 6. Jeda Transaksi / Tape Gap
+      let calculatedTradeGapSec: number | undefined;
+      if (checkTradeGap) {
+        const maxAllowedGapSec = scannerCfg?.maxTradeGapSeconds ?? 10;
+        let passGap = true;
+        let actualGapStr = 'N/A';
+        let gapReason: string | undefined;
+        if (recentTradesRes && recentTradesRes.length > 0) {
+          recentTradesRes.sort((a, b) => a.time - b.time);
+          const nowTs = Date.now();
+          const latestTrade = recentTradesRes[recentTradesRes.length - 1];
+          let maxGapSec = Math.max(0, (nowTs - latestTrade.time) / 1000);
+          for (let i = 1; i < recentTradesRes.length; i++) {
+            const g = (recentTradesRes[i].time - recentTradesRes[i - 1].time) / 1000;
+            if (g > maxGapSec) maxGapSec = g;
+          }
+          calculatedTradeGapSec = maxGapSec;
+          if (recentTradesRes.length < 5) {
+            passGap = false;
+            actualGapStr = `${recentTradesRes.length} tx`;
+            gapReason = `Hanya ${recentTradesRes.length} transaksi di tape`;
           } else {
-            pullbackTicks = 0;
+            actualGapStr = `${maxGapSec.toFixed(1)}s`;
+            if (maxGapSec >= maxAllowedGapSec) {
+              passGap = false;
+              gapReason = `Jeda transaksi ${maxGapSec.toFixed(1)}s ≥ ${maxAllowedGapSec}s`;
+            }
           }
-
-          // Telemetry status per detik (dibatasi 1x per detik agar bersih & tidak spam)
-          if (currentElapsedSec > lastLoggedSec && currentElapsedSec <= maxWaitSec && !isConfirmed) {
-            lastLoggedSec = currentElapsedSec;
-            const diffPct = peakPrice > 0 ? (((peakPrice - livePrice) / peakPrice) * 100) : 0;
-            const pbLabel = diffPct <= 0 ? `+0.00%` : `-${diffPct.toFixed(2)}%`;
-            logger.log(
-              'INFO',
-              `⏳ [WAIT ${currentElapsedSec}/${maxWaitSec}s] ${symbol}: Puncak $${formatCryptoPrice(peakPrice)} | Live $${formatCryptoPrice(livePrice)} (${pbLabel} / target -${minPullbackPct}%)`,
-              symbol
-            );
-          }
-
-          await new Promise((r) => setTimeout(r, 150));
         }
+        if (!passGap) {
+          failedCooldowns.push(scannerCfg?.tradeGapCooldownMinutes ?? Math.min(defaultCooldownMins, 5));
+        }
+        filterChecks.push({
+          key: 'tradeGap',
+          label: 'Jeda Trade',
+          enabled: true,
+          passed: passGap,
+          actual: actualGapStr,
+          threshold: `< ${maxAllowedGapSec}s`,
+          reason: gapReason,
+        });
+      } else {
+        filterChecks.push({
+          key: 'tradeGap',
+          label: 'Jeda Trade',
+          enabled: false,
+          passed: true,
+          actual: '-',
+          threshold: 'Nonaktif',
+        });
+      }
 
-        if (!isConfirmed) {
-          const reason = `Monster Pump / Runaway: Tidak ada konfirmasi pullback (-${minPullbackPct}%) dalam ${maxWaitSec}s`;
-          const runawayCooldownMins = this.config.scanner.upperWickCooldownMinutes ?? this.config.scanner.cooldownMinutes ?? 10;
-          this.scanner.setCooldown(symbol, runawayCooldownMins);
+      // 7. Bottom Sweep / V-Reversal 1m (Khusus SHORT)
+      if (!isAntiMartingaleLong && !isMomentumLongCandidate) {
+        const enSweep = checkBottomSweep;
+        const passSweep = !enSweep || !bottomSweepInfo?.swept;
+        if (!passSweep) failedCooldowns.push(defaultCooldownMins);
+        filterChecks.push({
+          key: 'bottomSweep',
+          label: 'Bottom Sweep',
+          enabled: enSweep,
+          passed: passSweep,
+          actual: enSweep ? (bottomSweepInfo?.actual || 'Aman') : '-',
+          threshold: enSweep ? 'Tanpa V-Sweep' : (alert.isExhaustion ? 'Bypass (Exhaustion)' : 'Nonaktif'),
+          reason: !passSweep ? bottomSweepInfo?.detail : undefined,
+        });
+      }
+
+      // 8. Filter Makro BTC & Macro Cooldown
+      const scannerBtcFilterOn = scannerCfg?.btcTrendFilterEnabled === true;
+      const macroCooling = scannerBtcFilterOn && this.isMacroCutLossCoolingDown(simulationSide);
+      const enBtcGuard = scannerBtcFilterOn && !alert.isExhaustion && !isMomentumLongCandidate;
+      const btcBlocked = enBtcGuard && !!btcTrend && (isAntiMartingaleLong ? !btcTrend.canLong : !btcTrend.canShort);
+      const passBtc = !macroCooling && !btcBlocked;
+      if (btcBlocked && !macroCooling) failedCooldowns.push(defaultCooldownMins);
+      filterChecks.push({
+        key: 'btcMacro',
+        label: 'BTC Macro',
+        enabled: scannerBtcFilterOn,
+        passed: passBtc,
+        actual: macroCooling
+          ? `Cooldown ${this.getMacroCutLossRemainingMinutes(simulationSide)}m`
+          : (btcTrend ? btcTrend.trend : 'N/A'),
+        threshold: scannerBtcFilterOn ? `Izinkan ${simulationSide}` : 'Nonaktif',
+        reason: macroCooling
+          ? `Macro Cooldown pasca Cut-Loss BTC (${simulationSide})`
+          : (btcBlocked ? `BTC sedang ${btcTrend?.trend} (${simulationSide} ditahan)` : undefined),
+      });
+
+      // 9. EMA Trend Filter (Khusus SHORT)
+      if (!isAntiMartingaleLong && !isMomentumLongCandidate) {
+        const enEma = checkEmaPre;
+        const passEma = !enEma || !!emaTrendRes?.allowed;
+        if (!passEma) failedCooldowns.push(defaultCooldownMins);
+        filterChecks.push({
+          key: 'emaTrend',
+          label: 'EMA Trend',
+          enabled: enEma,
+          passed: passEma,
+          actual: enEma ? (passEma ? 'Aman' : (emaTrendRes?.reason || 'Bullish')) : '-',
+          threshold: enEma ? `EMA ${scannerCfg.emaTrendFastPeriod ?? 9}/${scannerCfg.emaTrendSlowPeriod ?? 21}` : 'Nonaktif',
+          reason: !passEma ? emaTrendRes?.reason : undefined,
+        });
+      }
+
+      // 10. Trade Quality Score
+      const enQuality = !alert.isExhaustion && !!scannerCfg?.tradeQualityScoringEnabled;
+      const qThresh = scannerCfg?.tradeQualityThreshold ?? 60;
+      const passQuality = !enQuality || !!qualityRes?.pass;
+      if (!passQuality) failedCooldowns.push(defaultCooldownMins);
+      filterChecks.push({
+        key: 'qualityScore',
+        label: 'Quality Score',
+        enabled: enQuality,
+        passed: passQuality,
+        actual: enQuality && qualityRes ? `${qualityRes.score}/100` : '-',
+        threshold: enQuality ? `≥ ${qThresh}` : 'Nonaktif',
+        reason: !passQuality && qualityRes ? `Skor ${qualityRes.score}/100 < ${qThresh}` : undefined,
+      });
+
+      // 11. Hybrid Smart Money (Hanya jika mode HYBRID)
+      if (this.config.triggerStrategy === 'HYBRID') {
+        const smThresh = this.config.smartMoney?.thresholdShortRatio || 0.55;
+        const passHybrid = !checkHybridSm || !hybridSmMetrics || hybridSmMetrics.whaleShortRatio >= smThresh;
+        filterChecks.push({
+          key: 'hybridSm',
+          label: 'Hybrid Whale Short',
+          enabled: checkHybridSm,
+          passed: passHybrid,
+          actual: hybridSmMetrics ? `${(hybridSmMetrics.whaleShortRatio * 100).toFixed(1)}%` : 'N/A',
+          threshold: checkHybridSm ? `≥ ${(smThresh * 100).toFixed(0)}%` : 'Bypass',
+          reason: !passHybrid && hybridSmMetrics ? `Whale Short ${(hybridSmMetrics.whaleShortRatio * 100).toFixed(1)}% < ${(smThresh * 100).toFixed(0)}%` : undefined,
+        });
+      }
+
+      // 12. Spread Guard (Mode LIVE)
+      const passSpread = !checkLiveSpread || !spreadRes || spreadRes.spreadPct <= (scannerCfg?.maxSpreadPct ?? 0);
+      if (!passSpread) failedCooldowns.push(Math.min(defaultCooldownMins, 5));
+      filterChecks.push({
+        key: 'spread',
+        label: 'Spread Bid-Ask',
+        enabled: checkLiveSpread,
+        passed: passSpread,
+        actual: spreadRes ? `${spreadRes.spreadPct.toFixed(2)}%` : '-',
+        threshold: checkLiveSpread ? `≤ ${scannerCfg?.maxSpreadPct}%` : 'Khusus LIVE',
+        reason: !passSpread && spreadRes ? `Spread ${spreadRes.spreadPct.toFixed(2)}% > ${scannerCfg?.maxSpreadPct}%` : undefined,
+      });
+
+      // 13. Guard Momentum Long Mode LIVE
+      if (isMomentumLongCandidate && this.config.tradingMode === 'LIVE') {
+        failedCooldowns.push(longCfg?.cooldownMinutes ?? defaultCooldownMins);
+        filterChecks.push({
+          key: 'momentumLive',
+          label: 'Mode Momentum Long',
+          enabled: true,
+          passed: false,
+          actual: 'LIVE',
+          threshold: 'Khusus PAPER',
+          reason: 'Momentum Long belum mendukung eksekusi LIVE',
+        });
+      }
+
+      // 14. Konfirmasi Ekor Atas / Pullback Mikro (Hanya tunggu 5-8s jika seluruh filter instan di atas sudah LOLOS!)
+      let confirmedEntryPrice = alert.currentPrice;
+      const checkPullback = !alert.isExhaustion && !isAntiMartingaleLong && !isMomentumLongCandidate && !!scannerCfg?.upperWickPullbackEnabled;
+      const hasInstantFailure = filterChecks.some((c) => !c.passed);
+
+      if (checkPullback) {
+        const minPullbackPct = scannerCfg.upperWickPullbackMinPct ?? 0.3;
+        const maxWaitSec = scannerCfg.upperWickPullbackMaxWaitSeconds ?? 5;
+        if (hasInstantFailure) {
+          filterChecks.push({
+            key: 'pullback',
+            label: 'Pullback Atas',
+            enabled: true,
+            passed: true,
+            skippedCheck: true,
+            actual: 'Tidak diuji',
+            threshold: `-${minPullbackPct}% ≤${maxWaitSec}s`,
+            reason: 'Dilewati karena filter instan sudah gagal',
+          });
+        } else {
+          const waitStartTime = Date.now();
+          const deadline = waitStartTime + maxWaitSec * 1000;
+          let peakPrice = alert.currentPrice;
+          let isConfirmed = false;
+          let actualPullbackPctStr = '0.00';
+          let pullbackTicks = 0;
+          let lastLoggedSec = 0;
+
           logger.log(
-            'WARN',
-            `🛡️ [UPPER WICK FILTER] Lonjakan ${symbol} dilewati: Harga terus melaju tanpa pullback ${minPullbackPct}% dalam ${maxWaitSec}s (cooldown ${runawayCooldownMins}m).`,
+            'INFO',
+            `⏳ [UPPER WICK WAIT] ${symbol}: Menunggu konfirmasi ekor atas (pullback min ${minPullbackPct}% dari puncak) maks ${maxWaitSec}s...`,
             symbol
           );
-          this.recordSkippedSpike(alert, reason, simulationSide);
-          return;
+
+          while (Date.now() < deadline) {
+            const livePrice = this.scanner.getCurrentPrice(symbol);
+            const currentElapsedSec = Math.min(maxWaitSec, Math.floor((Date.now() - waitStartTime) / 1000) + 1);
+
+            if (livePrice > peakPrice) {
+              peakPrice = livePrice;
+              pullbackTicks = 0;
+            } else if (livePrice > 0 && livePrice <= peakPrice * (1 - minPullbackPct / 100)) {
+              pullbackTicks++;
+              if (pullbackTicks >= 2) {
+                actualPullbackPctStr = (((peakPrice - livePrice) / peakPrice) * 100).toFixed(2);
+                isConfirmed = true;
+                confirmedEntryPrice = livePrice;
+                logger.log(
+                  'SNIPER',
+                  `🎯 [UPPER WICK CONFIRMED ${currentElapsedSec}/${maxWaitSec}s] ${symbol}: Pullback valid (-${actualPullbackPctStr}%) dari puncak $${formatCryptoPrice(peakPrice)} ke $${formatCryptoPrice(livePrice)}.`,
+                  symbol
+                );
+                break;
+              }
+            } else {
+              pullbackTicks = 0;
+            }
+
+            if (currentElapsedSec > lastLoggedSec && currentElapsedSec <= maxWaitSec && !isConfirmed) {
+              lastLoggedSec = currentElapsedSec;
+              const diffPct = peakPrice > 0 ? (((peakPrice - livePrice) / peakPrice) * 100) : 0;
+              const pbLabel = diffPct <= 0 ? `+0.00%` : `-${diffPct.toFixed(2)}%`;
+              logger.log(
+                'INFO',
+                `⏳ [WAIT ${currentElapsedSec}/${maxWaitSec}s] ${symbol}: Puncak $${formatCryptoPrice(peakPrice)} | Live $${formatCryptoPrice(livePrice)} (${pbLabel} / target -${minPullbackPct}%)`,
+                symbol
+              );
+            }
+
+            await new Promise((r) => setTimeout(r, 150));
+          }
+
+          if (!isConfirmed) {
+            const runawayCooldownMins = scannerCfg.upperWickCooldownMinutes ?? defaultCooldownMins;
+            failedCooldowns.push(runawayCooldownMins);
+            filterChecks.push({
+              key: 'pullback',
+              label: 'Pullback Atas',
+              enabled: true,
+              passed: false,
+              actual: `Runaway (0 pullback ${maxWaitSec}s)`,
+              threshold: `-${minPullbackPct}% ≤${maxWaitSec}s`,
+              reason: `Monster Pump / Runaway tanpa pullback -${minPullbackPct}% dlm ${maxWaitSec}s`,
+            });
+          } else {
+            filterChecks.push({
+              key: 'pullback',
+              label: 'Pullback Atas',
+              enabled: true,
+              passed: true,
+              actual: `-${actualPullbackPctStr}%`,
+              threshold: `-${minPullbackPct}% ≤${maxWaitSec}s`,
+            });
+          }
         }
       }
 
-      // Proteksi Spread Guard: Cek apakah selisih Ask - Bid terlalu renggang (likuiditas tipis/orderbook kosong)
-      if (this.config.tradingMode === 'LIVE' && this.config.scanner?.maxSpreadPct && this.config.scanner.maxSpreadPct > 0) {
-        try {
-          const spreadInfo = await binanceFutures.getOrderbookSpread(symbol);
-          if (spreadInfo && spreadInfo.spreadPct > this.config.scanner.maxSpreadPct) {
-            const reason = `Spread Bid-Ask terlalu lebar (${spreadInfo.spreadPct.toFixed(2)}% > maks ${this.config.scanner.maxSpreadPct}%)`;
-            const spreadCooldownMins = Math.min(this.config.scanner.cooldownMinutes || 5, 5);
-            this.scanner.setCooldown(symbol, spreadCooldownMins);
-            logger.log(
-              'WARN',
-              `🛡️ [SPREAD GUARD] ${symbol} dilewati: Spread pasar terlalu lebar (${spreadInfo.spreadPct.toFixed(2)}% > maks ${this.config.scanner.maxSpreadPct}%). Orderbook tipis, aman dari jebakan slippage (cooldown ${spreadCooldownMins}m).`,
-              symbol
-            );
-            this.recordSkippedSpike(alert, reason, simulationSide);
-            return;
-          }
-        } catch {}
+      alert.paramsSnapshot = {
+        ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
+        priceChange24hPct: priceChange24h,
+        filterChecks,
+        marketSnapshot: {
+          priceChange24hPct: priceChange24h,
+          rsi1m: indicators?.rsi1m,
+          volRatio: indicators?.volRatio,
+          vol1mUsdt: indicators?.vol1mUsdt,
+          avgVol1mUsdt: indicators?.avgVol1mUsdt,
+          fundingRatePct: indicators?.fundingRatePct,
+          openInterestUsdt: indicators?.openInterestUsdt,
+          spreadPct: spreadRes?.spreadPct,
+          tradeGapSec: calculatedTradeGapSec,
+          capturedAt: Date.now(),
+        },
+      };
+
+      const failedChecks = filterChecks.filter((c) => !c.passed);
+      if (failedChecks.length > 0) {
+        const appliedCooldown = failedCooldowns.length > 0 ? Math.max(...failedCooldowns) : 0;
+        if (appliedCooldown > 0) {
+          this.scanner.setCooldown(symbol, appliedCooldown);
+        }
+
+        const alwaysShowKeys = new Set(['change24h', 'fundingRate', 'volRatio', 'rsi1m']);
+        const passedSummaryChecks = filterChecks.filter(
+          (c) => c.passed && !c.skippedCheck && (c.enabled || (alwaysShowKeys.has(c.key) && c.actual !== '-' && c.actual !== 'N/A'))
+        );
+
+        const failedSummary = failedChecks
+          .map((c) => `${c.label}: ${c.actual} (syarat ${c.threshold})`)
+          .join(' | ');
+        const passedSummary = passedSummaryChecks
+          .map((c) => `${c.label}: ${c.actual}${c.enabled ? '' : ' [off]'}`)
+          .join(' | ');
+        const skippedPullback = filterChecks.find((c) => c.skippedCheck);
+        const skippedNote = skippedPullback ? ` • ⏭️ ${skippedPullback.label}: tidak diuji` : '';
+
+        const fullReason = `❌ GAGAL (${failedChecks.length}): ${failedSummary}${passedSummary ? ` • ✅ LOLOS (${passedSummaryChecks.length}): ${passedSummary}` : ''}${skippedNote}`;
+
+        logger.log(
+          'WARN',
+          `🛡️ [SPIKE SKIP] ${symbol} (${simulationSide}, +${alert.surgePct.toFixed(2)}%): ${fullReason}${appliedCooldown > 0 ? ` (cooldown ${appliedCooldown}m)` : ''}`,
+          symbol
+        );
+        this.recordSkippedSpike(alert, fullReason, simulationSide);
+        return;
       }
 
       if (isMomentumLongCandidate) {
-        if (isRsiOverextended) {
-          const reason = `Momentum Long dilewati: RSI 1m (${indicators.rsi1m.toFixed(1)}) melebihi batas maksimum (${maxRsi1m})`;
-          const cooldownMinutes = longCfg?.cooldownMinutes ?? this.config.scanner.cooldownMinutes ?? 10;
-          this.scanner.setCooldown(symbol, cooldownMinutes);
-          logger.log('INFO', `🛡️ [LONG MAX RSI SKIP] ${symbol}: ${reason} (cooldown ${cooldownMinutes}m).`, symbol);
-          this.recordSkippedSpike(alert, reason, 'LONG');
-          return;
-        }
-
-        if (this.config.tradingMode === 'LIVE') {
-          const reason = 'Momentum Long belum mendukung eksekusi LIVE; sinyal dicatat tanpa membuka posisi Binance';
-          const cooldownMinutes = longCfg?.cooldownMinutes ?? this.config.scanner.cooldownMinutes ?? 10;
-          this.scanner.setCooldown(symbol, cooldownMinutes);
-          logger.log('WARN', `🛡️ [LIVE LONG DISABLED] ${symbol}: ${reason}.`, symbol);
-          this.recordSkippedSpike(alert, reason, 'LONG');
-          return;
-        }
-
         logger.log(
           'SNIPER',
           `🚀 [MOMENTUM LONG TRIGGER] ${symbol} memenuhi kriteria Super-Trend/Squeeze: Lonjakan +${alert.surgePct}%, Volume 1m ${indicators.volRatio.toFixed(1)}x rata-rata, Funding: ${indicators.fundingRatePct !== undefined ? indicators.fundingRatePct.toFixed(3) + '%' : 'N/A'}. Mengalihkan ke eksekusi LONG!`,
@@ -2158,11 +2271,9 @@ export class WickSniperEngine {
       entryTrend: gridBtcSnap?.trend || 'SIDEWAYS',
       entryBtcPrice: gridBtcSnap?.btcPrice,
       btcTrendStatus: gridBtcSnap,
-      smartMoneyFlowStatus: alert?.paramsSnapshot?.smartMoneyFlowStatus,
       priceChange24hPct: initial24hChange,
       paramsSnapshot: {
         ...this.captureParamsSnapshot(),
-        ...(alert?.paramsSnapshot?.smartMoneyFlowStatus ? { smartMoneyFlowStatus: alert.paramsSnapshot.smartMoneyFlowStatus } : {}),
         strategy: strategyType,
         isExhaustion,
         exhaustionDetail,
@@ -3934,7 +4045,12 @@ export class WickSniperEngine {
 
     if (pos.layers) {
       for (const l of pos.layers) {
-        if (l.status === 'PENDING') l.status = 'CANCELLED';
+        if (l.status === 'PENDING') {
+          l.status = 'CANCELLED';
+          if (l.orderId && this.config.tradingMode === 'LIVE') {
+            binanceFutures.cancelOrder(pos.symbol, l.orderId).catch(() => {});
+          }
+        }
       }
     }
 
@@ -5341,10 +5457,6 @@ export class WickSniperEngine {
       minRsiCooldownMinutes: this.config.scanner?.minRsiCooldownMinutes,
       maxRsi1m: this.config.scanner?.maxRsi1m,
       maxRsiCooldownMinutes: this.config.scanner?.maxRsiCooldownMinutes,
-      smartTraderFilterEnabled: this.config.scanner?.smartTraderFilterEnabled !== false,
-      smartTraderMinLongPct: this.config.scanner?.smartTraderMinLongPct ?? 55,
-      smartTraderBlockIfUnavailable: this.config.scanner?.smartTraderBlockIfUnavailable !== false,
-      smartTraderCooldownMinutes: this.config.scanner?.smartTraderCooldownMinutes ?? 5,
       minVolRatio: this.config.scanner?.minVolRatio,
       minVolRatioCooldownMinutes: this.config.scanner?.minVolRatioCooldownMinutes,
       maxVolRatio: this.config.scanner?.maxVolRatio,
@@ -5404,6 +5516,15 @@ export class WickSniperEngine {
       const pnl = isLong ? (closePrice - pos.avgEntryPrice) * pos.totalQty : (pos.avgEntryPrice - closePrice) * pos.totalQty;
       const finalRealizedPnl = Math.round((pnl + (pos.partialRealizedPnl || 0)) * 100) / 100;
       const pnlPct = Math.round(((isLong ? (closePrice - pos.avgEntryPrice) : (pos.avgEntryPrice - closePrice)) / pos.avgEntryPrice) * pos.leverage * 1000) / 10;
+
+      const filledLayersAtClose = (pos.layers || []).filter((l) => l.status === 'FILLED');
+      const totalTradeMarginForRoe = filledLayersAtClose.length > 0
+        ? filledLayersAtClose.reduce((sum, l) => sum + (l.marginUsdt || 0), 0)
+        : pos.totalMarginUsed;
+      const calcRoePct = (realizedUsdt: number): number => {
+        const base = totalTradeMarginForRoe > 0 ? totalTradeMarginForRoe : (pos.totalMarginUsed > 0 ? pos.totalMarginUsed : 1);
+        return Math.round((realizedUsdt / base) * 1000) / 10;
+      };
 
       let actualExitPrice = closePrice;
       let actualRealizedPnl = finalRealizedPnl;
@@ -5726,8 +5847,7 @@ export class WickSniperEngine {
               const isPartialMissing = pos.partialTpDone && (pos.partialRealizedPnl || 0) > 0 && totalTradedQty < totalExpectedQty * 0.8;
               const netBinancePnl = binancePnlSum - actualFee + (isPartialMissing ? (pos.partialRealizedPnl || 0) : 0);
               actualRealizedPnl = Math.round(netBinancePnl * 100) / 100;
-              const marginBase = pos.totalMarginUsed > 0 ? pos.totalMarginUsed : 1;
-              actualPnlPct = Math.round((actualRealizedPnl / marginBase) * 1000) / 10;
+              actualPnlPct = calcRoePct(actualRealizedPnl);
 
               const isTpOrderMatch = pos.tpOrderId || pos.tp2OrderId || pos.lastTpOrderId
                 ? closingTrades.some(
@@ -5761,15 +5881,13 @@ export class WickSniperEngine {
               const estFee = (pos.avgEntryPrice + fillExitPrice) * (execQty > 0 ? execQty : pos.totalQty) * 0.00045;
               actualFee = Math.round(estFee * 1000) / 1000;
               actualRealizedPnl = Math.round((grossPnl - actualFee + (pos.partialRealizedPnl || 0)) * 100) / 100;
-              const marginBase = pos.totalMarginUsed > 0 ? pos.totalMarginUsed : 1;
-              actualPnlPct = Math.round((actualRealizedPnl / marginBase) * 1000) / 10;
+              actualPnlPct = calcRoePct(actualRealizedPnl);
             } else {
               const grossPnl = pnl;
               const estFee = (pos.avgEntryPrice + closePrice) * pos.totalQty * 0.00045;
               actualFee = Math.round(estFee * 1000) / 1000;
               actualRealizedPnl = Math.round((grossPnl - actualFee + (pos.partialRealizedPnl || 0)) * 100) / 100;
-              const marginBase = pos.totalMarginUsed > 0 ? pos.totalMarginUsed : 1;
-              actualPnlPct = Math.round((actualRealizedPnl / marginBase) * 1000) / 10;
+              actualPnlPct = calcRoePct(actualRealizedPnl);
             }
 
             // Final sweep: Batalkan seluruh sisa order di Binance agar tidak ada order liar tertinggal
@@ -5782,8 +5900,7 @@ export class WickSniperEngine {
             const estFee = pos.avgEntryPrice * fbTotalQty * 0.0005 + closePrice * fbTotalQty * exitFeeRate;
             actualFee = Math.round(estFee * 1000) / 1000;
             actualRealizedPnl = Math.round((pnl + (pos.partialRealizedPnl || 0) - actualFee) * 100) / 100;
-            const marginBase = pos.totalMarginUsed > 0 ? pos.totalMarginUsed : 1;
-            actualPnlPct = Math.round((actualRealizedPnl / marginBase) * 1000) / 10;
+            actualPnlPct = calcRoePct(actualRealizedPnl);
             logger.log(
               'WARN',
               `⚠️ [PNL ESTIMASI] ${pos.symbol}: userTrades Binance kosong setelah retry. PnL dihitung lokal dengan estimasi fee $${actualFee.toFixed(3)} (bisa beda tipis dari Binance).`,
@@ -5814,7 +5931,8 @@ export class WickSniperEngine {
 
         // Hitung rata-rata tertimbang exit price jika ada partial TP
         if (pos.partialTpDone && partialQty > 0) {
-          const partialPrice = pos.partialExitPrice || pos.avgEntryPrice * (1 - (this.config.exit.takeProfitPct || 1) / 100);
+          const tpRatioPct = (this.config.exit.takeProfitPct || 1) / 100;
+          const partialPrice = pos.partialExitPrice || pos.avgEntryPrice * (pos.side === 'LONG' ? (1 + tpRatioPct) : (1 - tpRatioPct));
           actualExitPrice = ((partialQty * partialPrice) + (pos.totalQty * closePrice)) / paperTradeQty;
         }
 
@@ -7847,6 +7965,18 @@ export class WickSniperEngine {
     }
   }
 
+  public async setVirtualBalance(balance: number): Promise<void> {
+    if (!Number.isFinite(balance) || balance < 0) return;
+    this.virtualBalance = balance;
+    this.config.paperTrading = {
+      ...(this.config.paperTrading || {}),
+      initialVirtualBalance: balance,
+    };
+    await this.persistState();
+    this.broadcastConfig();
+    this.broadcastStatus();
+  }
+
   public resetDemoWallet() {
     this.virtualBalance = this.config.paperTrading?.initialVirtualBalance || 245;
     this.closedTrades = [];
@@ -7857,7 +7987,7 @@ export class WickSniperEngine {
     this.totalSpikesCount = 0;
     this.scanner.setRecentSpikes([]);
     this.activeSimSpikes.clear();
-    db.clearAllTrades().catch(() => { });
+    db.clearAllTrades(this.userId, true).catch(() => { });
     db.saveState(this.virtualBalance, [], 0, this.userId).catch(() => { });
     logger.log('INFO', '🧹 Saldo dan riwayat trade demo berhasil di-reset.');
     this.broadcastStatus();
@@ -9014,61 +9144,6 @@ export class WickSniperEngine {
     telegram.notifyNewOrder(initialPos, this.config.tradingMode, 0, 0, spacingPct, parseFloat(actualEffectiveTpPct), parseFloat(actualEffectiveSlPct));
 
     this.broadcastStatus();
-  }
-
-  /**
-   * Membangun objek SmartMoneyFlowStatus awal dari metrik pre-entry (untuk filter Anti-Martingale LONG & snapshot Layer 0)
-   */
-  private buildPreEntrySmartMoneyFlowStatus(
-    metrics: NonNullable<Awaited<ReturnType<typeof binanceFutures.getFastSmartTraderMetrics>>>,
-    minLongPct: number = 55,
-    livePrice?: number
-  ): SmartMoneyFlowStatus {
-    const stLong = metrics.smartTraderLongRatio;
-    const stShort = metrics.smartTraderShortRatio;
-    const stLongPct = stLong * 100;
-    const stShortPct = stShort * 100;
-    const stReversal = stShort >= 0.58;
-    const stAligned = stLongPct >= minLongPct && !stReversal;
-
-    let label = '';
-    if (stReversal) {
-      label = `⚠️ Smart Trader Berbalik: SHORT (${stShortPct.toFixed(0)}%) • Berlawanan`;
-    } else if (stAligned) {
-      label = `🧠 Smart Trader LONG (${stLongPct.toFixed(0)}%) • Searah`;
-    } else {
-      label = `⚖️ Smart Trader Lemah/Seimbang (${stLongPct.toFixed(0)}% L : ${stShortPct.toFixed(0)}% S)`;
-    }
-
-    const detail = `Smart Trader: ${stLongPct.toFixed(0)}% L / ${stShortPct.toFixed(0)}% S | Paus: ${(metrics.whaleLongRatio * 100).toFixed(0)}% L / ${(metrics.whaleShortRatio * 100).toFixed(0)}% S | Ritel: ${(metrics.retailLongRatio * 100).toFixed(0)}% L / ${(metrics.retailShortRatio * 100).toFixed(0)}% S`;
-
-    let whaleDistancePct: number | undefined;
-    if (metrics.whaleLongAvgEntry && metrics.whaleLongAvgEntry > 0 && livePrice && livePrice > 0) {
-      whaleDistancePct = ((livePrice - metrics.whaleLongAvgEntry) / metrics.whaleLongAvgEntry) * 100;
-    }
-
-    return {
-      whaleLongRatio: metrics.whaleLongRatio,
-      whaleShortRatio: metrics.whaleShortRatio,
-      whaleLongShortRatio: metrics.whaleLongShortRatio,
-      smartTraderLongRatio: stLong,
-      smartTraderShortRatio: stShort,
-      smartTraderAligned: stAligned,
-      retailLongRatio: metrics.retailLongRatio,
-      retailShortRatio: metrics.retailShortRatio,
-      whaleAvgEntry: metrics.whaleLongAvgEntry,
-      whaleDistancePct,
-      longWhalePositionsUsdt: metrics.longWhalePositionsUsdt,
-      shortWhalePositionsUsdt: metrics.shortWhalePositionsUsdt,
-      whaleWinratePct: metrics.longWhaleWinratePct,
-      whaleProfitWhales: metrics.longProfitWhales,
-      whaleTotalWhales: metrics.longWhales,
-      label,
-      detail,
-      aligned: stAligned,
-      reversalDetected: stReversal,
-      updatedAt: Date.now(),
-    };
   }
 
   /**

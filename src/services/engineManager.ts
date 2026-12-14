@@ -258,6 +258,7 @@ export class EngineManager {
 
     const baseEngine = this.getEngine(params.cloneFromProfileId || 'admin');
     const baseConfig = JSON.parse(JSON.stringify(baseEngine.getConfig()));
+    const initialBal = params.initialBalance || 1000;
     const finalConfig: BotConfig = {
       ...baseConfig,
       ...(params.configOverrides || {}),
@@ -276,6 +277,23 @@ export class EngineManager {
       risk: {
         ...baseConfig.risk,
         ...(params.configOverrides?.risk || {}),
+      },
+      smartMoney: {
+        ...(baseConfig.smartMoney || {}),
+        ...(params.configOverrides?.smartMoney || {}),
+      },
+      momentumLong: {
+        ...(baseConfig.momentumLong || {}),
+        ...(params.configOverrides?.momentumLong || {}),
+      },
+      schedule: {
+        ...(baseConfig.schedule || {}),
+        ...(params.configOverrides?.schedule || {}),
+      },
+      paperTrading: {
+        ...(baseConfig.paperTrading || {}),
+        ...(params.configOverrides?.paperTrading || {}),
+        initialVirtualBalance: initialBal,
       },
       tradingMode: 'PAPER', // Profil baru selalu aman dalam mode simulasi paper trading
     };
@@ -324,19 +342,25 @@ export class EngineManager {
       config?: Partial<BotConfig>;
     }
   ): Promise<void> {
-    const user = await db.getUserById(userId);
-    if (!user) throw new Error(`User profil ${userId} tidak ditemukan.`);
+    const engine = this.engines.get(userId);
+    const user = db.isConnected ? await db.getUserById(userId) : null;
+    if (!user && !engine) throw new Error(`User profil ${userId} tidak ditemukan.`);
 
     const dbUpdates: Partial<UserRecord> = {};
     if (updates.displayName) dbUpdates.displayName = updates.displayName;
     if (updates.password) dbUpdates.passwordHash = hashPassword(updates.password);
     if (updates.role && userId !== 'admin') dbUpdates.role = updates.role;
     if (updates.status && userId !== 'admin') dbUpdates.status = updates.status;
-    if (updates.virtualBalance !== undefined) dbUpdates.virtualBalance = updates.virtualBalance;
+    if (updates.virtualBalance !== undefined && Number.isFinite(updates.virtualBalance)) {
+      dbUpdates.virtualBalance = updates.virtualBalance;
+    }
 
-    const engine = this.engines.get(userId);
     if (updates.config && engine) {
       await engine.saveConfig(updates.config);
+      dbUpdates.config = engine.getConfig();
+    }
+    if (updates.virtualBalance !== undefined && Number.isFinite(updates.virtualBalance) && engine) {
+      await engine.setVirtualBalance(updates.virtualBalance);
       dbUpdates.config = engine.getConfig();
     }
 
@@ -345,10 +369,10 @@ export class EngineManager {
     }
 
     if (updates.status === 'DISABLED' && engine && userId !== 'admin') {
-      engine.stop();
+      engine.dispose();
       this.engines.delete(userId);
     } else if (updates.status === 'ACTIVE' && !engine && userId !== 'admin') {
-      const activeUser = await db.getUserById(userId);
+      const activeUser = db.isConnected ? await db.getUserById(userId) : user;
       if (activeUser) {
         const userEngine = new WickSniperEngine(this.configPath, userId, activeUser.config, activeUser.virtualBalance);
         this.engines.set(userId, userEngine);
@@ -364,7 +388,7 @@ export class EngineManager {
     }
     const engine = this.engines.get(userId);
     if (engine) {
-      engine.stop();
+      engine.dispose();
       this.engines.delete(userId);
     }
     if (db.isConnected) {

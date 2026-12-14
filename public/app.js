@@ -401,6 +401,11 @@ function switchActiveProfile(profileId) {
   fetchPaginatedSpikes(1);
   fetchDailySnapshots();
   fetchCoinPerformance();
+  if (socket) {
+    try { socket.onclose = null; socket.close(); } catch (e) {}
+    socket = null;
+  }
+  connectWebSocket();
 }
 window.switchActiveProfile = switchActiveProfile;
 
@@ -713,23 +718,26 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 function connectWebSocket() {
+  const token = getAuthToken();
+  if (!token) return;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return;
   }
   if (socket) {
-    try { socket.close(); } catch (e) {}
+    try { socket.onclose = null; socket.close(); } catch (e) {}
     socket = null;
   }
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${protocol}//${location.host}`;
+  const activeProfile = getActiveProfileId();
+  const wsUrl = `${protocol}//${location.host}?token=${encodeURIComponent(token)}&profileId=${encodeURIComponent(activeProfile)}`;
   socket = new WebSocket(wsUrl);
 
   const indicator = document.getElementById('ws-indicator');
   const statusText = document.getElementById('ws-status-text');
 
   socket.onopen = () => {
-    indicator.className = 'status-pill online';
-    statusText.innerText = 'TERHUBUNG';
+    if (indicator) indicator.className = 'status-pill online';
+    if (statusText) statusText.innerText = 'TERHUBUNG';
     const drawerWsStatus = document.getElementById('drawer-ws-status');
     if (drawerWsStatus) {
       drawerWsStatus.innerHTML = '<span class="text-green">ONLINE 🟢</span>';
@@ -772,7 +780,7 @@ function connectWebSocket() {
         }
       } else if (msg.type === 'LOG') {
         const logUserId = msg.userId || msg.data?.userId;
-        if (logUserId && currentActiveProfileId && logUserId !== currentActiveProfileId) {
+        if (logUserId && logUserId !== activeUser) {
           return;
         }
         appendLog(msg.data);
@@ -783,7 +791,7 @@ function connectWebSocket() {
         }
       } else if (msg.type === 'LOGS') {
         const logs = Array.isArray(msg.data) ? msg.data : [];
-        const filtered = logs.filter((l) => !l.userId || l.userId === currentActiveProfileId);
+        const filtered = logs.filter((l) => !l.userId || l.userId === activeUser);
         renderLogs(filtered);
       }
     } catch (e) {
@@ -791,14 +799,16 @@ function connectWebSocket() {
     }
   };
 
-  socket.onclose = () => {
-    indicator.className = 'status-pill offline';
-    statusText.innerText = 'TERPUTUS';
+  socket.onclose = (ev) => {
+    if (indicator) indicator.className = 'status-pill offline';
+    if (statusText) statusText.innerText = 'TERPUTUS';
     const drawerWsStatus = document.getElementById('drawer-ws-status');
     if (drawerWsStatus) {
       drawerWsStatus.innerHTML = '<span class="text-red">OFFLINE 🔴</span>';
     }
-    setTimeout(connectWebSocket, 3000);
+    if (ev?.code !== 4401 && getAuthToken()) {
+      setTimeout(connectWebSocket, 3000);
+    }
   };
 }
 
@@ -1506,15 +1516,21 @@ function renderStatus(status) {
   }
 
   // 7. Render Closed Trades
-  if (tradesState.page === 1 && !tradesState.symbol && tradesState.outcome === 'ALL' && tradesState.mode === 'ALL') {
+  if (
+    tradesState.page === 1 &&
+    !tradesState.symbol &&
+    tradesState.outcome === 'ALL' &&
+    tradesState.mode === 'ALL' &&
+    (!tradesState.strategy || tradesState.strategy === 'ALL')
+  ) {
     tradesState.total = status.totalTrades;
     tradesState.totalPages = Math.ceil(status.totalTrades / tradesState.limit) || 1;
     renderClosedTradesTable(status.recentTrades || []);
     updateTradesPaginationUI();
   }
 
-  // 8. Render Daily Snapshots & Equity Chart
-  if (status.dailySnapshots && status.dailySnapshots.length > 0) {
+  // 8. Render Daily Snapshots & Equity Chart (hindari menimpa query 30 hari dari DB)
+  if ((!currentDailySnapshots || currentDailySnapshots.length === 0) && status.dailySnapshots && status.dailySnapshots.length > 0) {
     renderDailySnapshotsTable(status.dailySnapshots);
   }
 
@@ -2371,6 +2387,7 @@ let tradesState = {
   symbol: '',
   outcome: 'ALL',
   mode: 'ALL',
+  strategy: 'ALL',
 };
 
 let radarState = {
@@ -2432,8 +2449,10 @@ function updateTradesPaginationUI() {
 }
 
 function changeTradesPage(delta) {
-  const newPage = tradesState.page + delta;
-  if (newPage >= 1 && newPage <= tradesState.totalPages) {
+  const target = tradesState.page + delta;
+  const maxPage = Math.max(1, tradesState.totalPages || 1);
+  const newPage = delta < 0 ? Math.max(1, target) : Math.min(maxPage, target);
+  if (newPage !== tradesState.page && newPage >= 1) {
     fetchPaginatedTrades(newPage);
   }
 }
@@ -2459,7 +2478,7 @@ function resetTradesFilter() {
 }
 
 async function fetchPaginatedSpikes(page = 1) {
-  radarState.page = page;
+  const targetPage = Math.max(1, parseInt(page, 10) || 1);
   const symbol = (document.getElementById('radar-filter-symbol')?.value || '').trim();
   const status = document.getElementById('radar-filter-status')?.value || 'ALL';
   radarState.symbol = symbol;
@@ -2467,7 +2486,7 @@ async function fetchPaginatedSpikes(page = 1) {
 
   try {
     const params = new URLSearchParams({
-      page: String(radarState.page),
+      page: String(targetPage),
       limit: String(radarState.limit),
     });
     if (symbol) params.append('symbol', symbol);
@@ -2476,16 +2495,22 @@ async function fetchPaginatedSpikes(page = 1) {
     const res = await authFetch(`/api/spikes?${params.toString()}`);
     const data = await res.json();
     if (data.success) {
-      radarState.totalPages = data.totalPages || 1;
-      radarState.total = data.total || 0;
+      radarState.page = Number(data.page) || targetPage;
+      radarState.totalPages = Math.max(1, Number(data.totalPages) || 1);
+      radarState.total = Number(data.total) || 0;
       renderSpikesTable(data.spikes);
       if (data.simStats) {
-        updateRadarSimSummaryUI(data.simStats);
+        try {
+          updateRadarSimSummaryUI(data.simStats);
+        } catch (simErr) {
+          console.warn('Gagal update sim summary UI:', simErr);
+        }
       }
       updateRadarPaginationUI();
     }
   } catch (e) {
     console.warn('Gagal memuat radar spikes:', e);
+    updateRadarPaginationUI();
   }
 }
 
@@ -2507,7 +2532,7 @@ function updateRadarSimSummaryUI(stats) {
   if (activeEl) activeEl.innerText = `${active} Koin`;
   const subEl = document.getElementById('sim-active-sub');
   if (subEl) {
-    const maxHold = currentBotConfig?.exit?.maxHoldMinutes || 45;
+    const maxHold = currentConfig?.exit?.maxHoldMinutes || 45;
     subEl.innerText = `Pemantauan Maks ${maxHold} Menit`;
   }
 }
@@ -2523,8 +2548,10 @@ function updateRadarPaginationUI() {
 }
 
 function changeRadarPage(delta) {
-  const newPage = radarState.page + delta;
-  if (newPage >= 1 && newPage <= radarState.totalPages) {
+  const target = radarState.page + delta;
+  const maxPage = Math.max(1, radarState.totalPages || 1);
+  const newPage = delta < 0 ? Math.max(1, target) : Math.min(maxPage, target);
+  if (newPage !== radarState.page && newPage >= 1) {
     fetchPaginatedSpikes(newPage);
   }
 }
@@ -2547,6 +2574,88 @@ function resetRadarFilter() {
 
 let currentLoadedSpikes = [];
 
+function resolveSpikeFilterChecks(spike) {
+  const params = spike?.paramsSnapshot || {};
+  if (Array.isArray(params.filterChecks) && params.filterChecks.length > 0) {
+    return params.filterChecks;
+  }
+  const market = params.marketSnapshot || {};
+  const checks = [];
+  const p24 = spike?.priceChange24hPct ?? params.priceChange24hPct ?? market.priceChange24hPct;
+  if (p24 !== undefined && p24 !== null && !Number.isNaN(Number(p24))) {
+    const val = Number(p24);
+    const max24 = Number(params.max24hChangePct || 0);
+    const rawMin24 = Number(params.min24hChangePct || 0);
+    const min24 = rawMin24 > 0 ? -rawMin24 : rawMin24;
+    const en = max24 > 0 || min24 < 0;
+    const pass = !(max24 > 0 && val > max24) && !(min24 < 0 && val < min24);
+    const th = max24 > 0 && min24 < 0 ? `${min24}%..+${max24}%` : min24 < 0 ? `≥ ${min24}%` : max24 > 0 ? `≤ +${max24}%` : 'Nonaktif';
+    checks.push({ key: 'change24h', label: '24h Change', enabled: en, passed: pass, actual: `${val >= 0 ? '+' : ''}${val.toFixed(1)}%`, threshold: th });
+  }
+  if (market.fundingRatePct !== undefined && market.fundingRatePct !== null) {
+    const fr = Number(market.fundingRatePct);
+    const enFr = params.fundingRateFilterEnabled !== false;
+    const rawMinFr = Number(params.minFundingRatePct ?? -0.10);
+    const minFr = rawMinFr > 0 ? -rawMinFr : rawMinFr;
+    const maxFr = Number(params.maxFundingRatePct || 0);
+    const hasFr = enFr && (minFr < 0 || maxFr > 0);
+    const pass = !hasFr || (!(minFr < 0 && fr < minFr) && !(maxFr > 0 && fr > maxFr));
+    const th = !hasFr ? 'Nonaktif' : (minFr < 0 && maxFr > 0 ? `${minFr.toFixed(2)}%..+${maxFr.toFixed(2)}%` : minFr < 0 ? `≥ ${minFr.toFixed(2)}%` : `≤ +${maxFr.toFixed(2)}%`);
+    checks.push({ key: 'fundingRate', label: 'Funding Rate', enabled: hasFr, passed: pass, actual: `${fr >= 0 ? '+' : ''}${fr.toFixed(3)}%`, threshold: th });
+  }
+  if (market.volRatio !== undefined && market.volRatio !== null) {
+    const vr = Number(market.volRatio);
+    const minV = Number(params.minVolRatio || 0);
+    const maxV = Number(params.maxVolRatio || 0);
+    const en = !params.isExhaustion && (minV > 0 || maxV > 0);
+    const pass = !en || (!(minV > 0 && vr < minV) && !(maxV > 0 && vr > maxV));
+    const th = !en ? 'Nonaktif' : (minV > 0 && maxV > 0 ? `${minV}x–${maxV}x` : minV > 0 ? `≥ ${minV}x` : `≤ ${maxV}x`);
+    checks.push({ key: 'volRatio', label: 'Vol Ratio 1m', enabled: en, passed: pass, actual: `${vr.toFixed(1)}x`, threshold: th });
+  }
+  if (market.rsi1m !== undefined && market.rsi1m !== null) {
+    const rsi = Number(market.rsi1m);
+    const minR = Number(params.minRsi1m || 0);
+    const maxR = Number(params.maxRsi1m || 0);
+    const en = !params.isExhaustion && (minR > 0 || maxR > 0);
+    const pass = !en || (!(minR > 0 && rsi < minR) && !(maxR > 0 && rsi > maxR));
+    const th = !en ? 'Nonaktif' : (minR > 0 && maxR > 0 ? `${minR}–${maxR}` : minR > 0 ? `≥ ${minR}` : `≤ ${maxR}`);
+    checks.push({ key: 'rsi1m', label: 'RSI 1m', enabled: en, passed: pass, actual: rsi.toFixed(1), threshold: th });
+  }
+  return checks;
+}
+
+function renderSpikeFilterAuditHtml(spike) {
+  const auditChecks = resolveSpikeFilterChecks(spike);
+  if (auditChecks.length === 0) return '';
+  const failCount = auditChecks.filter((c) => !c.passed).length;
+  const passCount = auditChecks.filter((c) => c.passed && c.enabled && !c.skippedCheck).length;
+  return `
+    <div class="td-section-title">🛡️ Audit Kelulusan Semua Filter (${failCount} Gagal · ${passCount} Lolos Aktif)</div>
+    <div class="radar-audit-grid">
+      ${auditChecks.map((c) => {
+        const stateClass = !c.passed ? 'fail' : (c.enabled && !c.skippedCheck ? 'pass' : '');
+        const stateLabel = !c.passed
+          ? '<span style="color:#ff6b6b;">❌ GAGAL</span>'
+          : c.skippedCheck
+            ? '<span style="color:#fbbf24;">⏭️ TIDAK DIUJI</span>'
+            : c.enabled
+              ? '<span style="color:#30d158;">✅ LOLOS</span>'
+              : '<span style="color:#94a3b8;">⚪ NONAKTIF</span>';
+        return `
+          <div class="radar-audit-card ${stateClass}">
+            <div class="radar-audit-head">
+              <span>${escapeHtml(c.label)}</span>
+              ${stateLabel}
+            </div>
+            <div class="radar-audit-meta">Aktual: <b>${escapeHtml(c.actual || '-')}</b> · Syarat: <b>${escapeHtml(c.threshold || '-')}</b></div>
+            ${c.reason ? `<div style="font-size:10.5px; color:#ffb84d;">${escapeHtml(c.reason)}</div>` : ''}
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
 function renderSpikesTable(spikes) {
   currentLoadedSpikes = spikes || [];
   const latestDetailButton = document.getElementById('radar-latest-detail-btn');
@@ -2557,21 +2666,56 @@ function renderSpikesTable(spikes) {
     return;
   }
 
+  const keyMetricKeys = new Set(['change24h', 'fundingRate', 'volRatio', 'rsi1m']);
+
   tbody.innerHTML = spikes
     .slice(0, radarState.limit)
     .map((s) => {
       const timeStr = formatDateTime(s.timestamp, true);
+      const checks = resolveSpikeFilterChecks(s);
+      const failedChecks = checks.filter((c) => !c.passed);
+      const visiblePassChecks = checks.filter(
+        (c) => c.passed && !c.skippedCheck && (c.enabled || (keyMetricKeys.has(c.key) && c.actual && c.actual !== '-' && c.actual !== 'N/A'))
+      );
+
       let statusBadge = '';
       if (s.status === 'EXECUTING') {
-        statusBadge = `<span class="badge-radar-status sniped">SNIPED 🎯</span>`;
-      } else if (s.status === 'SKIPPED') {
-        const reason = s.skipReason || 'Dilewati filter proteksi';
+        const passChips = visiblePassChecks
+          .map((c) => `<span class="radar-check-chip ${c.enabled ? 'pass' : 'off'}" title="${escapeHtml(`${c.label}: ${c.actual} (${c.threshold})`)}">✅ ${escapeHtml(c.label)}: ${escapeHtml(c.actual)}</span>`)
+          .join('');
         statusBadge = `
           <div class="radar-status-cell">
-            <span class="badge-radar-status skipped" title="${escapeHtml(reason)}">DILEWATI 🛡️</span>
-            <span class="radar-skip-reason" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
+            <span class="badge-radar-status sniped">SNIPED 🎯</span>
+            ${passChips ? `<div class="radar-check-list">${passChips}</div>` : ''}
           </div>
         `;
+      } else if (s.status === 'SKIPPED') {
+        const reason = s.skipReason || 'Dilewati filter proteksi';
+        if (failedChecks.length > 0) {
+          const failChips = failedChecks
+            .map((c) => `<span class="radar-check-chip fail" title="${escapeHtml(`${c.label}: ${c.actual} (syarat ${c.threshold}) ${c.reason || ''}`)}">❌ ${escapeHtml(c.label)}: ${escapeHtml(c.actual)} (${escapeHtml(c.threshold)})</span>`)
+            .join('');
+          const passChips = visiblePassChecks
+            .map((c) => `<span class="radar-check-chip ${c.enabled ? 'pass' : 'off'}" title="${escapeHtml(`${c.label}: ${c.actual} (${c.threshold})`)}">${c.enabled ? '✅' : '⚪'} ${escapeHtml(c.label)}: ${escapeHtml(c.actual)}</span>`)
+            .join('');
+          statusBadge = `
+            <div class="radar-status-cell">
+              <span class="badge-radar-status skipped" title="${escapeHtml(reason)}">DILEWATI 🛡️ (${failedChecks.length} Gagal / ${visiblePassChecks.length} Lolos)</span>
+              <div class="radar-check-list">${failChips}${passChips}</div>
+            </div>
+          `;
+        } else {
+          const extraChips = visiblePassChecks
+            .map((c) => `<span class="radar-check-chip ${c.enabled ? 'pass' : 'off'}">${c.enabled ? '✅' : '⚪'} ${escapeHtml(c.label)}: ${escapeHtml(c.actual)}</span>`)
+            .join('');
+          statusBadge = `
+            <div class="radar-status-cell">
+              <span class="badge-radar-status skipped" title="${escapeHtml(reason)}">DILEWATI 🛡️</span>
+              <span class="radar-skip-reason" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
+              ${extraChips ? `<div class="radar-check-list">${extraChips}</div>` : ''}
+            </div>
+          `;
+        }
       } else {
         statusBadge = `<span class="badge-radar-status pending">TERDETEKSI ⏳</span>`;
       }
@@ -2750,7 +2894,7 @@ function openRadarSpikeDetail(spikeId) {
     </div>`;
 
   const paramRows = Object.entries(params)
-    .filter(([key, value]) => key !== 'marketSnapshot' && value !== undefined && value !== null)
+    .filter(([key, value]) => key !== 'marketSnapshot' && key !== 'filterChecks' && value !== undefined && value !== null)
     .map(([key, value]) => `
       <div class="radar-snapshot-item">
         <span>${escapeHtml(formatParamLabel(key))}</span>
@@ -2759,7 +2903,7 @@ function openRadarSpikeDetail(spikeId) {
     .join('');
   let simDetails = '<div class="td-section-title">Belum ada hasil simulasi pasca-filter.</div>';
   if (sim) {
-    const simLev = Number(sim.leverage || params.leverage || currentBotConfig?.leverage || 5);
+    const simLev = Number(sim.leverage || params.leverage || currentConfig?.leverage || 5);
     const pnlVal = Number(sim.simulatedPnlPct || 0);
     const rawMove = sim.priceMovePct !== undefined
       ? Number(sim.priceMovePct)
@@ -2793,6 +2937,9 @@ function openRadarSpikeDetail(spikeId) {
   if (title) title.innerText = `Detail Radar Spike: ${spike.symbol}`;
   if (badge) badge.innerText = `${sideLabel} · ${statusLabels[spike.status] || spike.status}`;
 
+  const auditSectionHtml = renderSpikeFilterAuditHtml(spike);
+  const spike24hVal = spike.priceChange24hPct ?? params.priceChange24hPct ?? market.priceChange24hPct;
+
   body.innerHTML = `
     <div class="td-section-title">Peristiwa Spike</div>
     <div class="td-post-exit-grid">
@@ -2803,13 +2950,16 @@ function openRadarSpikeDetail(spikeId) {
       ${renderStat('Lonjakan', `+${Number(spike.surgePct || 0).toFixed(2)}%`)}
       ${renderStat('Lookback', `${Number(spike.lookbackSeconds || 0)} detik`)}
     </div>
-    ${spike.skipReason ? `<div class="radar-detail-reason"><b>Alasan dilewati</b><span>${escapeHtml(spike.skipReason)}</span></div>` : ''}
+    ${spike.skipReason ? `<div class="radar-detail-reason"><b>Ringkasan Keputusan Filter</b><span>${escapeHtml(spike.skipReason)}</span></div>` : ''}
+    ${auditSectionHtml}
     <div class="td-section-title">Indikator Saat Kejadian</div>
     <div class="td-post-exit-grid">
+      ${renderStat('Perubahan 24 jam', spike24hVal === undefined || spike24hVal === null ? '-' : `${Number(spike24hVal) >= 0 ? '+' : ''}${Number(spike24hVal).toFixed(2)}%`)}
+      ${renderStat('Funding rate', market.fundingRatePct === undefined ? '-' : `${Number(market.fundingRatePct) >= 0 ? '+' : ''}${Number(market.fundingRatePct).toFixed(4)}%`)}
       ${renderStat('RSI 1m', market.rsi1m === undefined ? '-' : Number(market.rsi1m).toFixed(1))}
       ${renderStat('Rasio volume 1m', market.volRatio === undefined ? '-' : `${Number(market.volRatio).toFixed(1)}x`)}
       ${renderStat('Volume 1m (USDT)', market.vol1mUsdt === undefined ? '-' : Number(market.vol1mUsdt).toLocaleString('en-US'))}
-      ${renderStat('Funding rate', market.fundingRatePct === undefined ? '-' : `${Number(market.fundingRatePct).toFixed(4)}%`)}
+      ${renderStat('Jeda transaksi tape', market.tradeGapSec === undefined ? '-' : `${Number(market.tradeGapSec).toFixed(1)} detik`)}
       ${renderStat('Open interest (USDT)', market.openInterestUsdt === undefined ? '-' : Number(market.openInterestUsdt).toLocaleString('en-US'))}
     </div>
     <div class="td-section-title">Konfigurasi Layer & Cakupan Simulasi</div>
@@ -2852,7 +3002,7 @@ function openSpikeSimModal(spikeId) {
   const bodyEl = document.getElementById('spike-sim-body');
   if (!modal || !bodyEl) return;
 
-  const lev = Number(sim.leverage || params.leverage || currentBotConfig?.leverage || 5);
+  const lev = Number(sim.leverage || params.leverage || currentConfig?.leverage || 5);
   const pnl = Number(sim.simulatedPnlPct || 0);
   const pnlSign = pnl >= 0 ? '+' : '';
   const pnlStr = `${pnlSign}${pnl.toFixed(2)}% ROE`;
@@ -2871,7 +3021,7 @@ function openSpikeSimModal(spikeId) {
   const missedUsdt = Math.abs(realPnlVal).toFixed(2);
   const realPnlStr = `${realPnlVal >= 0 ? '+' : '-'}$${Math.abs(realPnlVal).toFixed(2)} USDT`;
 
-  const maxHoldMins = sim.maxHoldMinutes || params.maxHoldMinutes || currentBotConfig?.exit?.maxHoldMinutes || 45;
+  const maxHoldMins = sim.maxHoldMinutes || params.maxHoldMinutes || currentConfig?.exit?.maxHoldMinutes || 45;
   let outcomeClass = 'tracking';
   let outcomeTitle = '⏳ Simulasi Pemantauan Sedang Berjalan';
   let bannerClass = 'tracking';
@@ -2936,9 +3086,11 @@ function openSpikeSimModal(spikeId) {
 
     <div style="background: rgba(0,0,0,0.25); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 16px;">
       <div style="font-size: 11px; color: var(--text-muted); font-weight: 700; text-transform: uppercase; margin-bottom: 4px;">Alasan Koin Ditolak / Dilewati:</div>
-      <div style="font-size: 13px; color: #ffb84d; font-weight: 600;">${escapeHtml(s.skipReason || 'Filter Proteksi')}</div>
+      <div style="font-size: 12.5px; color: #ffb84d; font-weight: 600; line-height: 1.45;">${escapeHtml(s.skipReason || 'Filter Proteksi')}</div>
       <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">Lonjakan terdeteksi: <b>+${Number(s.surgePct || 0).toFixed(2)}%</b> dalam ${s.lookbackSeconds || 5}s pada ${formatDateTime(s.timestamp, true)}</div>
     </div>
+
+    ${renderSpikeFilterAuditHtml(s)}
 
     <div class="td-section-title">📊 Parameter & Model Jaring Simulasi</div>
     <div class="td-post-exit-grid" style="margin-bottom: 16px;">
@@ -4700,7 +4852,7 @@ function openTradeDetailModal(tradeId, tradeIndex) {
 
     // Fetch snapshot 30 menit pasca-exit secara dinamis dari server jika belum lengkap
     if (!t.postExit30m || !t.postExit30m.isComplete) {
-      fetch(`/api/trades/${encodeURIComponent(t.id)}/post-exit-30m`)
+      authFetch(`/api/trades/${encodeURIComponent(t.id)}/post-exit-30m`)
         .then((res) => res.json())
         .then((data) => {
           if (data && data.success && data.snapshot) {
@@ -5703,7 +5855,7 @@ function populateSettingsForm(cfg) {
   const longEnabledCheckbox = document.getElementById('cfg-long-enabled');
   if (longEnabledCheckbox) {
     longEnabledCheckbox.checked = cfg.momentumLong?.enabled !== false;
-    toggleLongSettingsGroup();
+    if (typeof window.toggleLongSettingsGroup === 'function') window.toggleLongSettingsGroup();
   }
   setVal('cfg-long-min-surge', cfg.momentumLong?.minSurgePct ?? 3.0);
   setVal('cfg-long-min-vol-ratio', cfg.momentumLong?.minVolRatio ?? 4.0);
@@ -5797,9 +5949,21 @@ function getSettingsFormData() {
     const el = document.getElementById(id);
     return el ? el.value : def;
   };
+  const numOr = (id, def) => {
+    const raw = getVal(id, '');
+    if (raw === '' || raw === null || raw === undefined) return def;
+    const n = parseFloat(raw);
+    return Number.isFinite(n) ? n : def;
+  };
+  const intOr = (id, def) => {
+    const raw = getVal(id, '');
+    if (raw === '' || raw === null || raw === undefined) return def;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) ? n : def;
+  };
 
-  const maxCoinsGlobal = parseInt(getVal('cfg-max-coins', '2'), 10) || 2;
-  const rawSmMax = parseInt(getVal('cfg-sm-max-positions', String(maxCoinsGlobal)), 10) || maxCoinsGlobal;
+  const maxCoinsGlobal = Math.max(1, intOr('cfg-max-coins', 2));
+  const rawSmMax = Math.max(1, intOr('cfg-sm-max-positions', maxCoinsGlobal));
   const unifiedMaxCoins = Math.max(maxCoinsGlobal, rawSmMax);
 
   return {
@@ -5810,156 +5974,156 @@ function getSettingsFormData() {
       direction: getVal('cfg-sm-direction', 'BOTH'),
       signalDriver: getVal('cfg-sm-signal-driver', 'SMART_TRADER'),
       period: getVal('cfg-sm-period', '5m'),
-      thresholdShortRatio: (parseFloat(getVal('cfg-sm-thresh-short', '60')) || 60) / 100,
-      thresholdLongRatio: (parseFloat(getVal('cfg-sm-thresh-long', '60')) || 60) / 100,
+      thresholdShortRatio: numOr('cfg-sm-thresh-short', 60) / 100,
+      thresholdLongRatio: numOr('cfg-sm-thresh-long', 60) / 100,
       retailTrapFilter: !!document.getElementById('cfg-sm-retail-trap')?.checked,
       retailTrapFilterShort: !!document.getElementById('cfg-sm-retail-trap-short')?.checked,
-      retailTrapFilterLong: !!document.getElementById('cfg-sm-retail-trap')?.checked,
-      retailTrapThresholdShort: parseFloat(getVal('cfg-sm-retail-trap-thresh-short', '50')) || 50,
-      retailTrapThresholdLong: parseFloat(getVal('cfg-sm-retail-trap-thresh-long', '50')) || 50,
-      takeProfitPct: parseFloat(getVal('cfg-sm-tp-pct', '1.5')) || 1.5,
-      stopLossPct: parseFloat(getVal('cfg-sm-sl-pct', '1.2')) || 1.2,
+      retailTrapFilterLong: document.getElementById('cfg-sm-retail-trap-long') ? !!document.getElementById('cfg-sm-retail-trap-long').checked : !!document.getElementById('cfg-sm-retail-trap')?.checked,
+      retailTrapThresholdShort: numOr('cfg-sm-retail-trap-thresh-short', 50),
+      retailTrapThresholdLong: numOr('cfg-sm-retail-trap-thresh-long', 50),
+      takeProfitPct: numOr('cfg-sm-tp-pct', 1.5),
+      stopLossPct: numOr('cfg-sm-sl-pct', 1.2),
       structuralSlEnabled: !!document.getElementById('cfg-sm-structural-sl-enabled')?.checked,
-      structuralSlBufferPct: parseFloat(getVal('cfg-sm-structural-sl-buffer', '0.3')) || 0.3,
-      marginUsdt: parseFloat(getVal('cfg-sm-margin', '5')) || 5,
-      leverage: parseInt(getVal('cfg-sm-leverage', '5'), 10) || 5,
+      structuralSlBufferPct: numOr('cfg-sm-structural-sl-buffer', 0.3),
+      marginUsdt: numOr('cfg-sm-margin', 5),
+      leverage: Math.max(1, intOr('cfg-sm-leverage', 5)),
       maxConcurrentPositions: unifiedMaxCoins,
-      cooldownMinutes: parseInt(getVal('cfg-sm-cooldown', '30'), 10) || 30,
-      maxHoldHours: parseInt(getVal('cfg-sm-max-hold-hours', '8'), 10) ?? 8,
+      cooldownMinutes: intOr('cfg-sm-cooldown', 30),
+      maxHoldHours: intOr('cfg-sm-max-hold-hours', 8),
       entryOrderType: getVal('cfg-sm-entry-order-type', 'LIMIT'),
-      limitWaitSeconds: parseInt(getVal('cfg-sm-limit-wait-sec', '15'), 10) || 15,
-      entryLayers: parseInt(getVal('cfg-sm-layers', '1'), 10) || 1,
-      layerSpacingPct: parseFloat(getVal('cfg-sm-layer-spacing', '0.8')) || 0.8,
+      limitWaitSeconds: intOr('cfg-sm-limit-wait-sec', 15),
+      entryLayers: Math.max(1, intOr('cfg-sm-layers', 1)),
+      layerSpacingPct: numOr('cfg-sm-layer-spacing', 0.8),
       progressiveSpacingEnabled: !!document.getElementById('cfg-sm-progressive-spacing')?.checked,
-      maxTotalMarginPerCoin: parseFloat(getVal('cfg-sm-max-coin-margin', '50')) || 50,
-      gridEmergencySlBufferPct: parseFloat(getVal('cfg-sm-grid-emergency-sl', '3.0')) || 3.0,
+      maxTotalMarginPerCoin: numOr('cfg-sm-max-coin-margin', 50),
+      gridEmergencySlBufferPct: numOr('cfg-sm-grid-emergency-sl', 3.0),
       ladderExitEnabled: !!document.getElementById('cfg-sm-ladder-exit')?.checked,
-      ladderSteps: parseInt(getVal('cfg-sm-ladder-steps', '4'), 10) || 4,
-      martingaleMultiplier: (!isNaN(parseFloat(getVal('cfg-sm-martingale-mult', '1.10'))) && parseFloat(getVal('cfg-sm-martingale-mult', '1.10')) >= 1.0) ? parseFloat(getVal('cfg-sm-martingale-mult', '1.10')) : 1.10,
-      martingaleMaxCap: 1.5,
+      ladderSteps: Math.max(1, intOr('cfg-sm-ladder-steps', 4)),
+      martingaleMultiplier: (numOr('cfg-sm-martingale-mult', 1.10) >= 1.0) ? numOr('cfg-sm-martingale-mult', 1.10) : 1.10,
+      martingaleMaxCap: currentConfig?.smartMoney?.martingaleMaxCap ?? 1.5,
       trailingTpEnabled: !!document.getElementById('cfg-sm-trailing-tp')?.checked,
-      trailingCallbackPct: parseFloat(getVal('cfg-sm-trailing-callback', '0.3')) || 0.3,
+      trailingCallbackPct: numOr('cfg-sm-trailing-callback', 0.3),
       rsiFilterEnabled: !!document.getElementById('cfg-sm-rsi-filter')?.checked,
-      minRsiShort: parseFloat(getVal('cfg-sm-min-rsi-short', '48')) || 48,
-      maxRsiShort: parseFloat(getVal('cfg-sm-max-rsi-short', '65')) || 65,
-      maxRsiLong: parseFloat(getVal('cfg-sm-max-rsi-long', '62')) || 62,
+      minRsiShort: numOr('cfg-sm-min-rsi-short', 48),
+      maxRsiShort: numOr('cfg-sm-max-rsi-short', 65),
+      maxRsiLong: numOr('cfg-sm-max-rsi-long', 62),
       fundingRateFilterEnabled: !!document.getElementById('cfg-sm-funding-filter-enabled')?.checked,
-      minFundingRatePct: parseFloat(getVal('cfg-sm-min-funding-short', '-0.02')) ?? -0.02,
-      maxFundingRatePct: parseFloat(getVal('cfg-sm-max-funding-long', '0.10')) ?? 0.10,
+      minFundingRatePct: numOr('cfg-sm-min-funding-short', -0.02),
+      maxFundingRatePct: numOr('cfg-sm-max-funding-long', 0.10),
       min24hRangeFilterEnabled: !!document.getElementById('cfg-sm-range-filter-enabled')?.checked,
-      min24hRangePct: parseFloat(getVal('cfg-sm-min-range-pct', '12')) || 12,
+      min24hRangePct: numOr('cfg-sm-min-range-pct', 12),
       min24hChangeFilterEnabled: !!document.getElementById('cfg-sm-change-filter-enabled')?.checked,
-      min24hChangePct: parseFloat(getVal('cfg-sm-min-change-pct', '7')) || 7,
+      min24hChangePct: numOr('cfg-sm-min-change-pct', 7),
       rvolFilterEnabled: !!document.getElementById('cfg-sm-rvol-filter-enabled')?.checked,
-      minRvolMultiplier: parseFloat(getVal('cfg-sm-min-rvol-mult', '1.5')) || 1.5,
+      minRvolMultiplier: numOr('cfg-sm-min-rvol-mult', 1.5),
       pullbackConfirmationEnabled: !!document.getElementById('cfg-sm-pullback-enabled')?.checked,
       executionMode: document.getElementById('cfg-sm-pullback-enabled')?.checked ? getVal('cfg-sm-execution-mode', 'TWO_STAGE_PULLBACK') : 'DIRECT_MARKET',
       pullbackTargetAnchor: getVal('cfg-sm-target-anchor', 'WHALE_VWAP_OR_ATR'),
-      whaleMaxPremiumPct: parseFloat(getVal('cfg-sm-whale-premium', '0.15')) || 0.15,
-      atrPullbackMultiplier: parseFloat(getVal('cfg-sm-atr-pullback-mult', '0.4')) || 0.4,
-      reboundThresholdPct: parseFloat(getVal('cfg-sm-rebound-pct', '0.15')) || 0.15,
-      reboundThresholdShortPct: parseFloat(getVal('cfg-sm-rebound-short-pct', '0.25')) || 0.25,
-      signalTtlMinutes: parseInt(getVal('cfg-sm-signal-ttl', '30'), 10) || 30,
-      invalidationThresholdPct: parseFloat(getVal('cfg-sm-invalidation-pct', '1.2')) || 1.2,
-      pullbackMinPct: parseFloat(getVal('cfg-sm-pullback-min', '0.3')) || 0.3,
-      pullbackMaxWaitSeconds: parseInt(getVal('cfg-sm-pullback-wait', '12'), 10) || 12,
+      whaleMaxPremiumPct: numOr('cfg-sm-whale-premium', 0.15),
+      atrPullbackMultiplier: numOr('cfg-sm-atr-pullback-mult', 0.4),
+      reboundThresholdPct: numOr('cfg-sm-rebound-pct', 0.15),
+      reboundThresholdShortPct: numOr('cfg-sm-rebound-short-pct', 0.25),
+      signalTtlMinutes: intOr('cfg-sm-signal-ttl', 30),
+      invalidationThresholdPct: numOr('cfg-sm-invalidation-pct', 1.2),
+      pullbackMinPct: numOr('cfg-sm-pullback-min', 0.3),
+      pullbackMaxWaitSeconds: intOr('cfg-sm-pullback-wait', 12),
       whaleDistanceFilterEnabled: !!document.getElementById('cfg-sm-whale-dist-enabled')?.checked,
-      maxWhaleDistancePct: parseFloat(getVal('cfg-sm-whale-max-dist', '1.5')) || 1.5,
+      maxWhaleDistancePct: numOr('cfg-sm-whale-max-dist', 1.5),
       whaleHealthFilterEnabled: !!document.getElementById('cfg-sm-whale-health-enabled')?.checked,
-      minWhaleWinratePct: parseFloat(getVal('cfg-sm-min-whale-winrate', '50')) || 50,
-      maxWhaleAdverseLossPct: parseFloat(getVal('cfg-sm-max-whale-adverse', '0.8')) || 0.8,
+      minWhaleWinratePct: numOr('cfg-sm-min-whale-winrate', 50),
+      maxWhaleAdverseLossPct: numOr('cfg-sm-max-whale-adverse', 0.8),
       atrFilterEnabled: !!document.getElementById('cfg-sm-atr-filter-enabled')?.checked,
       atrTimeframe: getVal('cfg-sm-atr-timeframe', '15m'),
-      atrPeriod: parseInt(getVal('cfg-sm-atr-period', '14'), 10) || 14,
-      minAtrPct: parseFloat(getVal('cfg-sm-min-atr-pct', '0.8')) || 0.8,
-      maxAtrPct: parseFloat(getVal('cfg-sm-max-atr-pct', '3.0')) || 3.0,
+      atrPeriod: Math.max(1, intOr('cfg-sm-atr-period', 14)),
+      minAtrPct: numOr('cfg-sm-min-atr-pct', 0.8),
+      maxAtrPct: numOr('cfg-sm-max-atr-pct', 3.0),
       atrDynamicSlTpEnabled: !!document.getElementById('cfg-sm-atr-dynamic-sltp')?.checked,
-      atrSlMultiplier: parseFloat(getVal('cfg-sm-atr-sl-mult', '1.2')) || 1.2,
-      maxStopLossPct: parseFloat(getVal('cfg-sm-max-sl-pct', '2.5')) || 2.5,
-      atrTpMultiplier: parseFloat(getVal('cfg-sm-atr-tp-mult', '1.8')) || 1.8,
+      atrSlMultiplier: numOr('cfg-sm-atr-sl-mult', 1.2),
+      maxStopLossPct: numOr('cfg-sm-max-sl-pct', 2.5),
+      atrTpMultiplier: numOr('cfg-sm-atr-tp-mult', 1.8),
       autoBepEnabled: !!document.getElementById('cfg-sm-auto-bep')?.checked,
-      atrBepTriggerMultiplier: parseFloat(getVal('cfg-sm-atr-bep-mult', '0.6')) || 0.6,
-      autoBepBufferPct: parseFloat(getVal('cfg-sm-auto-bep-buffer-pct', '0.3')) || 0.3,
+      atrBepTriggerMultiplier: numOr('cfg-sm-atr-bep-mult', 0.6),
+      autoBepBufferPct: numOr('cfg-sm-auto-bep-buffer-pct', 0.3),
       smartTraderFilterEnabled: !!document.getElementById('cfg-sm-smart-trader-filter')?.checked,
-      smartTraderMinRatio: parseFloat(getVal('cfg-sm-smart-trader-min-ratio', '30')) || 30,
-      minWhaleRatioLong: parseFloat(getVal('cfg-sm-min-whale-ratio-long', '10')) || 10,
-      minWhaleRatioShort: parseFloat(getVal('cfg-sm-min-whale-ratio-short', '70')) || 70,
-      minWhaleRatio: parseFloat(getVal('cfg-sm-min-whale-ratio-long', '30')) || 30,
+      smartTraderMinRatio: numOr('cfg-sm-smart-trader-min-ratio', 30),
+      minWhaleRatioLong: numOr('cfg-sm-min-whale-ratio-long', 10),
+      minWhaleRatioShort: numOr('cfg-sm-min-whale-ratio-short', 70),
+      minWhaleRatio: numOr('cfg-sm-min-whale-ratio', 30),
       emaFilterEnabled: !!document.getElementById('cfg-sm-ema-filter-enabled')?.checked,
       emaTimeframe: getVal('cfg-sm-ema-timeframe', '15m'),
-      emaPeriod: parseInt(getVal('cfg-sm-ema-period', '50'), 10) || 50,
-      minEmaDistancePct: parseFloat(getVal('cfg-sm-min-ema-distance', '1.0')) >= 0 ? parseFloat(getVal('cfg-sm-min-ema-distance', '1.0')) : 1.0,
-      maxEmaDistancePct: parseFloat(getVal('cfg-sm-max-ema-distance', '5.0')) >= 0 ? parseFloat(getVal('cfg-sm-max-ema-distance', '5.0')) : 5.0,
+      emaPeriod: Math.max(1, intOr('cfg-sm-ema-period', 50)),
+      minEmaDistancePct: Math.max(0, numOr('cfg-sm-min-ema-distance', 1.0)),
+      maxEmaDistancePct: Math.max(0, numOr('cfg-sm-max-ema-distance', 5.0)),
       btcTrendFilterEnabled: !!document.getElementById('cfg-sm-btc-trend-enabled')?.checked,
       btcTrendTimeframe: getVal('cfg-sm-btc-trend-tf', '1h'),
-      btcTrendEmaPeriod: parseInt(getVal('cfg-sm-btc-trend-ema', '50'), 10) || 50,
-      btcTrendDeadbandPct: parseFloat(getVal('cfg-sm-btc-trend-deadband', '0.25')) || 0.25,
-      btcDropThresholdPct: parseFloat(getVal('cfg-sm-btc-drop-threshold', '1.0')) || 1.0,
+      btcTrendEmaPeriod: Math.max(1, intOr('cfg-sm-btc-trend-ema', 50)),
+      btcTrendDeadbandPct: numOr('cfg-sm-btc-trend-deadband', 0.25),
+      btcDropThresholdPct: numOr('cfg-sm-btc-drop-threshold', 1.0),
       btcTrendInheritSideways: !!document.getElementById('cfg-sm-btc-trend-inherit')?.checked,
       lowVolumeAdaptiveEnabled: !!document.getElementById('cfg-sm-low-vol-enabled')?.checked,
-      lowVolumeThresholdUsdt: parseFloat(getVal('cfg-sm-low-vol-thresh', '20000000')) || 20000000,
-      lowVolumeMarginDivisor: parseFloat(getVal('cfg-sm-low-vol-margin-divisor', '2')) || 2,
-      lowVolumeSlMultiplier: parseFloat(getVal('cfg-sm-low-vol-sl-mult', '2.0')) || 2.0,
-      lowVolumeTpMultiplier: parseFloat(getVal('cfg-sm-low-vol-tp-mult', '1.0')) || 1.0,
-      lowVolumeSlTpMultiplier: parseFloat(getVal('cfg-sm-low-vol-sl-mult', '2.0')) || 2.0,
+      lowVolumeThresholdUsdt: numOr('cfg-sm-low-vol-thresh', 20000000),
+      lowVolumeMarginDivisor: numOr('cfg-sm-low-vol-margin-divisor', 2),
+      lowVolumeSlMultiplier: numOr('cfg-sm-low-vol-sl-mult', 2.0),
+      lowVolumeTpMultiplier: numOr('cfg-sm-low-vol-tp-mult', 1.0),
+      lowVolumeSlTpMultiplier: numOr('cfg-sm-low-vol-sl-mult', 2.0),
     },
     tradingMode: getVal('cfg-mode', 'PAPER'),
-    leverage: parseInt(getVal('cfg-leverage', '5')) || 5,
+    leverage: Math.max(1, intOr('cfg-leverage', 5)),
     marginType: getVal('cfg-margin-type', 'CROSSED'),
     paperTrading: {
-      initialVirtualBalance: parseFloat(getVal('cfg-virtual-balance', '245')) || 245,
+      initialVirtualBalance: numOr('cfg-virtual-balance', 245),
     },
     scanner: {
       ...(currentConfig?.scanner || {}),
-      spikeMinPercent: parseFloat(getVal('cfg-spike-pct', '2.0')) || 2.0,
+      spikeMinPercent: numOr('cfg-spike-pct', 2.0),
       dynamicWeekendSpikeEnabled: !!document.getElementById('cfg-am-dynamic-spike-enabled')?.checked,
-      weekendSpikeMinPercent: parseFloat(getVal('cfg-am-spike-weekend', '2.5')) || 2.5,
-      weekdaySpikeMinPercent: parseFloat(getVal('cfg-am-spike-weekday', '2.3')) || 2.3,
-      min24hVolumeUsdt: parseFloat(getVal('cfg-min-24h-vol', '1500000')) || 0,
-      max24hVolumeUsdt: parseFloat(getVal('cfg-max-24h-vol', '300000000')) || 0,
-      maxSpreadPct: parseFloat(getVal('cfg-max-spread', '0.25')) || 0,
+      weekendSpikeMinPercent: numOr('cfg-am-spike-weekend', 2.5),
+      weekdaySpikeMinPercent: numOr('cfg-am-spike-weekday', 2.3),
+      min24hVolumeUsdt: numOr('cfg-min-24h-vol', 0),
+      max24hVolumeUsdt: numOr('cfg-max-24h-vol', 0),
+      maxSpreadPct: numOr('cfg-max-spread', 0),
       autoBlacklist: !!document.getElementById('cfg-auto-blacklist')?.checked,
-      max24hChangePct: parseFloat(getVal('cfg-max-24h-change', '0')) || 0,
-      min24hChangePct: parseFloat(getVal('cfg-min-24h-change', '-20')) || 0,
+      max24hChangePct: numOr('cfg-max-24h-change', 0),
+      min24hChangePct: numOr('cfg-min-24h-change', -20),
       fundingRateFilterEnabled: !!document.getElementById('cfg-wick-funding-enabled')?.checked,
-      minFundingRatePct: parseFloat(getVal('cfg-wick-min-funding', '-0.10')) || 0,
-      maxFundingRatePct: parseFloat(getVal('cfg-wick-max-funding', '0')) || 0,
+      minFundingRatePct: numOr('cfg-wick-min-funding', -0.10),
+      maxFundingRatePct: numOr('cfg-wick-max-funding', 0),
       emaTrendFilterEnabled: !!document.getElementById('cfg-ema-trend-enabled')?.checked,
-      emaTrendFastPeriod: parseInt(getVal('cfg-ema-fast-period', '9'), 10) || 9,
-      emaTrendSlowPeriod: parseInt(getVal('cfg-ema-slow-period', '21'), 10) || 21,
+      emaTrendFastPeriod: Math.max(1, intOr('cfg-ema-fast-period', 9)),
+      emaTrendSlowPeriod: Math.max(1, intOr('cfg-ema-slow-period', 21)),
       tradeQualityScoringEnabled: !!document.getElementById('cfg-quality-score-enabled')?.checked,
-      tradeQualityThreshold: parseFloat(getVal('cfg-quality-threshold', '60')) || 60,
+      tradeQualityThreshold: numOr('cfg-quality-threshold', 60),
       skipBottomRejectionEnabled: !!document.getElementById('cfg-bottom-rejection-enabled')?.checked,
-      bottomRejectionMinRangePct: parseFloat(getVal('cfg-bottom-rejection-range', '1.5')) || 1.5,
-      bottomRejectionWickRatio: parseFloat(getVal('cfg-bottom-rejection-ratio', '2.0')) || 2.0,
+      bottomRejectionMinRangePct: numOr('cfg-bottom-rejection-range', 1.5),
+      bottomRejectionWickRatio: numOr('cfg-bottom-rejection-ratio', 2.0),
       upperWickPullbackEnabled: !!document.getElementById('cfg-upper-wick-pullback-enabled')?.checked,
-      upperWickPullbackMinPct: parseFloat(getVal('cfg-upper-wick-pullback-min', '0.3')) || 0.3,
-      upperWickPullbackMaxWaitSeconds: parseInt(getVal('cfg-upper-wick-pullback-wait', '5'), 10) || 5,
-      upperWickCooldownMinutes: parseInt(getVal('cfg-upper-wick-pullback-cooldown', '10'), 10) || 10,
+      upperWickPullbackMinPct: numOr('cfg-upper-wick-pullback-min', 0.3),
+      upperWickPullbackMaxWaitSeconds: intOr('cfg-upper-wick-pullback-wait', 5),
+      upperWickCooldownMinutes: intOr('cfg-upper-wick-pullback-cooldown', 10),
       tradeGapFilterEnabled: !!document.getElementById('cfg-trade-gap-enabled')?.checked,
-      maxTradeGapSeconds: parseFloat(getVal('cfg-max-trade-gap-seconds', '10')) || 10,
-      tradeGapCooldownMinutes: parseInt(getVal('cfg-trade-gap-cooldown', '5'), 10) || 5,
-      minRsi1m: parseFloat(getVal('cfg-min-rsi', '50')) || 0,
-      minRsiCooldownMinutes: parseInt(getVal('cfg-min-rsi-cooldown', '10'), 10) || 10,
-      maxRsi1m: parseFloat(getVal('cfg-max-rsi', '0')) || 0,
-      maxRsiCooldownMinutes: parseInt(getVal('cfg-max-rsi-cooldown', '10'), 10) || 10,
+      maxTradeGapSeconds: numOr('cfg-max-trade-gap-seconds', 10),
+      tradeGapCooldownMinutes: intOr('cfg-trade-gap-cooldown', 5),
+      minRsi1m: numOr('cfg-min-rsi', 0),
+      minRsiCooldownMinutes: intOr('cfg-min-rsi-cooldown', 10),
+      maxRsi1m: numOr('cfg-max-rsi', 0),
+      maxRsiCooldownMinutes: intOr('cfg-max-rsi-cooldown', 10),
       smartTraderFilterEnabled: document.getElementById('cfg-am-smart-trader-filter-enabled') ? !!document.getElementById('cfg-am-smart-trader-filter-enabled').checked : true,
-      smartTraderMinLongPct: parseFloat(getVal('cfg-am-smart-trader-min-long-pct', '55')) || 55,
+      smartTraderMinLongPct: numOr('cfg-am-smart-trader-min-long-pct', 55),
       smartTraderBlockIfUnavailable: document.getElementById('cfg-am-smart-trader-block-unavailable') ? !!document.getElementById('cfg-am-smart-trader-block-unavailable').checked : true,
-      smartTraderCooldownMinutes: parseInt(getVal('cfg-am-smart-trader-cooldown', '5'), 10) || 5,
-      minVolRatio: parseFloat(getVal('cfg-min-vol-ratio', '1.0')) || 0,
-      minVolRatioCooldownMinutes: parseInt(getVal('cfg-min-vol-ratio-cooldown', '5'), 10) || 5,
-      maxVolRatio: parseFloat(getVal('cfg-max-vol-ratio', '20.0')) || 0,
-      maxVolRatioCooldownMinutes: parseInt(getVal('cfg-max-vol-ratio-cooldown', '10'), 10) || 10,
+      smartTraderCooldownMinutes: intOr('cfg-am-smart-trader-cooldown', 5),
+      minVolRatio: numOr('cfg-min-vol-ratio', 0),
+      minVolRatioCooldownMinutes: intOr('cfg-min-vol-ratio-cooldown', 5),
+      maxVolRatio: numOr('cfg-max-vol-ratio', 0),
+      maxVolRatioCooldownMinutes: intOr('cfg-max-vol-ratio-cooldown', 10),
       exhaustionModeEnabled: !!document.getElementById('cfg-exhaustion-enabled')?.checked,
-      exhaustionMin24hChangePct: parseFloat(getVal('cfg-exhaustion-min-change', '30')) || 30,
-      exhaustionMin24hVolumeUsdt: parseFloat(getVal('cfg-exhaustion-min-vol', '30000000')) || 30000000,
+      exhaustionMin24hChangePct: numOr('cfg-exhaustion-min-change', 30),
+      exhaustionMin24hVolumeUsdt: numOr('cfg-exhaustion-min-vol', 30000000),
       exhaustionTimeframe: getVal('cfg-exhaustion-timeframe', '2m'),
-      exhaustionMaPeriod: parseInt(getVal('cfg-exhaustion-ma-period', '7'), 10) || 7,
-      exhaustionMinDeviationPct: parseFloat(getVal('cfg-exhaustion-min-dev', '6.0')) || 6.0,
-      exhaustionMinCandleRangePct: parseFloat(getVal('cfg-exhaustion-min-range', '5.0')) || 5.0,
-      exhaustionMinVolMultiplier: parseFloat(getVal('cfg-exhaustion-vol-mult', '2.0')) || 2.0,
-      cooldownMinutes: parseInt(getVal('cfg-cooldown', '20')) || 20,
+      exhaustionMaPeriod: Math.max(1, intOr('cfg-exhaustion-ma-period', 7)),
+      exhaustionMinDeviationPct: numOr('cfg-exhaustion-min-dev', 6.0),
+      exhaustionMinCandleRangePct: numOr('cfg-exhaustion-min-range', 5.0),
+      exhaustionMinVolMultiplier: numOr('cfg-exhaustion-vol-mult', 2.0),
+      cooldownMinutes: intOr('cfg-cooldown', 20),
       whitelistEnabled: !!document.getElementById('cfg-whitelist-enabled')?.checked,
       whitelistSymbols: (getVal('cfg-whitelist-symbols', '') || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
       excludeSymbols: (getVal('cfg-exclude-symbols', '') || '')
@@ -5967,80 +6131,80 @@ function getSettingsFormData() {
         .map(s => s.trim().toUpperCase())
         .filter(Boolean),
       dataSource: getVal('cfg-data-source', 'WEBSOCKET'),
-      pollingIntervalMs: parseInt(getVal('cfg-polling-interval', '1000'), 10) || 1000,
+      pollingIntervalMs: Math.max(100, intOr('cfg-polling-interval', 1000)),
     },
     exit: {
       ...(currentConfig?.exit || {}),
-      takeProfitPct: parseFloat(getVal('cfg-tp-pct', '1.2')) || 1.2,
-      hardStopLossPct: parseFloat(getVal('cfg-sl-pct', '4.5')) || 4.5,
-      maxHoldMinutes: parseInt(getVal('cfg-max-hold', '60')) || 60,
+      takeProfitPct: numOr('cfg-tp-pct', 1.2),
+      hardStopLossPct: numOr('cfg-sl-pct', 4.5),
+      maxHoldMinutes: intOr('cfg-max-hold', 60),
       atrDynamicSlTpEnabled: !!document.getElementById('cfg-atr-dynamic-enabled')?.checked,
-      atrPeriod: parseInt(getVal('cfg-atr-period', '14'), 10) || 14,
-      atrSlMultiplier: parseFloat(getVal('cfg-atr-sl-multiplier', '1.5')) || 1.5,
-      atrTpMultiplier: parseFloat(getVal('cfg-atr-tp-multiplier', '2.5')) || 2.5,
+      atrPeriod: Math.max(1, intOr('cfg-atr-period', 14)),
+      atrSlMultiplier: numOr('cfg-atr-sl-multiplier', 1.5),
+      atrTpMultiplier: numOr('cfg-atr-tp-multiplier', 2.5),
       atrDeferHardStopBeforeLastLayer: !!document.getElementById('cfg-atr-defer-hard-stop')?.checked,
-      atrMinLayersToProtect: parseInt(getVal('cfg-atr-min-layers', '0'), 10) || 0,
-      gridEmergencySlBufferPct: parseFloat(getVal('cfg-grid-emergency-sl-buffer', '2.5')) || 2.5,
+      atrMinLayersToProtect: intOr('cfg-atr-min-layers', 0),
+      gridEmergencySlBufferPct: numOr('cfg-grid-emergency-sl-buffer', 2.5),
       earlyExitMomentumEnabled: !!document.getElementById('cfg-early-exit-momentum-enabled')?.checked,
-      earlyExitMinLayersPct: parseFloat(getVal('cfg-early-exit-min-layers-pct', '60')) || 60,
-      earlyExitMinLossSlPct: parseFloat(getVal('cfg-early-exit-min-loss-sl-pct', '60')) || 60,
-      earlyExitMinBullishCandles: parseInt(getVal('cfg-early-exit-candles', '5')) || 5,
-      earlyExitMinRisePct: parseFloat(getVal('cfg-early-exit-rise', '1.5')) || 1.5,
-      earlyExitCooldownMinutes: parseInt(getVal('cfg-early-exit-cooldown', '60')) || 60,
-      hardStopCooldownMinutes: parseInt(getVal('cfg-hard-sl-cooldown', '180')) || 180,
+      earlyExitMinLayersPct: numOr('cfg-early-exit-min-layers-pct', 60),
+      earlyExitMinLossSlPct: numOr('cfg-early-exit-min-loss-sl-pct', 60),
+      earlyExitMinBullishCandles: intOr('cfg-early-exit-candles', 5),
+      earlyExitMinRisePct: numOr('cfg-early-exit-rise', 1.5),
+      earlyExitCooldownMinutes: intOr('cfg-early-exit-cooldown', 60),
+      hardStopCooldownMinutes: intOr('cfg-hard-sl-cooldown', 180),
       bepDefenseEnabled: !!document.getElementById('cfg-bep-defense-enabled')?.checked,
       bepFinalLayerEnabled: document.getElementById('cfg-bep-final-layer-enabled') ? !!document.getElementById('cfg-bep-final-layer-enabled').checked : true,
-      bepMaxLayersTrigger: parseInt(getVal('cfg-bep-max-layers-trigger', '0'), 10) || 0,
-      bepFastFillEnabled: true,
-      bepFastFillSeconds: parseInt(getVal('cfg-bep-fast-fill-seconds', '120'), 10) || 120,
-      bepFastFillMinLayers: parseInt(getVal('cfg-bep-fast-fill-layers', '0'), 10) || 0,
-      bepBufferPct: parseFloat(getVal('cfg-bep-buffer-pct', '0.08')) || 0.08,
-      bepCooldownMinutes: parseInt(getVal('cfg-bep-cooldown', '15'), 10) || 15,
-      takeProfit2Pct: parseFloat(getVal('cfg-tp2-pct', '2.4')) || 2.4,
-      takeProfit3Pct: parseFloat(getVal('cfg-tp3-pct', '4.5')) || 4.5,
+      bepMaxLayersTrigger: intOr('cfg-bep-max-layers-trigger', 0),
+      bepFastFillEnabled: document.getElementById('cfg-bep-fast-fill-enabled') ? !!document.getElementById('cfg-bep-fast-fill-enabled').checked : (currentConfig?.exit?.bepFastFillEnabled ?? true),
+      bepFastFillSeconds: intOr('cfg-bep-fast-fill-seconds', 120),
+      bepFastFillMinLayers: intOr('cfg-bep-fast-fill-layers', 0),
+      bepBufferPct: numOr('cfg-bep-buffer-pct', 0.08),
+      bepCooldownMinutes: intOr('cfg-bep-cooldown', 15),
+      takeProfit2Pct: numOr('cfg-tp2-pct', 2.4),
+      takeProfit3Pct: numOr('cfg-tp3-pct', 4.5),
       partialTpEnabled: !!document.getElementById('cfg-partial-tp-enabled')?.checked,
-      partialTpRatio: (parseFloat(getVal('cfg-partial-tp-ratio', '70')) || 70) / 100,
+      partialTpRatio: numOr('cfg-partial-tp-ratio', 70) / 100,
       ladderExitEnabled: !!document.getElementById('cfg-ladder-exit-enabled')?.checked,
-      ladderSteps: parseInt(getVal('cfg-ladder-steps', '3'), 10) || 3,
+      ladderSteps: Math.max(1, intOr('cfg-ladder-steps', 3)),
       antiMartingaleAutoLadderEnabled: !!document.getElementById('cfg-am-auto-ladder-enabled')?.checked,
-      antiMartingaleLadderWrLow: parseFloat(getVal('cfg-am-ladder-wr-low', '52')) || 52,
-      antiMartingaleLadderWrHigh: parseFloat(getVal('cfg-am-ladder-wr-high', '60')) || 60,
-      antiMartingaleLadderSteps: parseInt(getVal('cfg-am-ladder-steps', '2'), 10) || 2,
-      antiMartingaleLadderTp1Pct: parseFloat(getVal('cfg-am-ladder-tp1-pct', '0')) || 0,
+      antiMartingaleLadderWrLow: numOr('cfg-am-ladder-wr-low', 52),
+      antiMartingaleLadderWrHigh: numOr('cfg-am-ladder-wr-high', 60),
+      antiMartingaleLadderSteps: Math.max(2, intOr('cfg-am-ladder-steps', 2)),
+      antiMartingaleLadderTp1Pct: numOr('cfg-am-ladder-tp1-pct', 0),
       portfolioTpEnabled: document.getElementById('cfg-portfolio-tp-enabled') ? !!document.getElementById('cfg-portfolio-tp-enabled').checked : true,
-      portfolioTpTargetPct: parseFloat(getVal('cfg-portfolio-tp-target', '10.0')) || 10.0,
-      portfolioTpMinProfitPct: parseFloat(getVal('cfg-portfolio-tp-min-profit', '0.5')) || 0.5,
+      portfolioTpTargetPct: numOr('cfg-portfolio-tp-target', 10.0),
+      portfolioTpMinProfitPct: numOr('cfg-portfolio-tp-min-profit', 0.5),
       trendShiftExitEnabled: document.getElementById('cfg-trend-shift-exit-enabled') ? !!document.getElementById('cfg-trend-shift-exit-enabled').checked : true,
-      trendShiftMinProfitPct: parseFloat(getVal('cfg-trend-shift-min-profit', '0.5')) || 0.5,
+      trendShiftMinProfitPct: numOr('cfg-trend-shift-min-profit', 0.5),
       trendShiftCloseOnLoss: document.getElementById('cfg-trend-shift-close-on-loss') ? !!document.getElementById('cfg-trend-shift-close-on-loss').checked : true,
-      trendShiftBtcDeltaPct: parseFloat(getVal('cfg-trend-shift-btc-delta', '0.5')) || 0.5,
-      trendShiftCooldownMinutes: parseInt(getVal('cfg-trend-shift-cooldown-mins', '45'), 10) || 45,
+      trendShiftBtcDeltaPct: numOr('cfg-trend-shift-btc-delta', 0.5),
+      trendShiftCooldownMinutes: intOr('cfg-trend-shift-cooldown-mins', 45),
       trailingSlEnabled: !!document.getElementById('cfg-trailing-sl-enabled')?.checked,
       trailingTpEnabled: !!document.getElementById('cfg-trailing-tp-enabled')?.checked,
-      trailingCallbackPct: parseFloat(getVal('cfg-trailing-tp-callback', '0.4')) || 0.4,
+      trailingCallbackPct: numOr('cfg-trailing-tp-callback', 0.4),
       extendHoldOnRedCandleEnabled: !!document.getElementById('cfg-extend-hold-red-enabled')?.checked,
-      extendHoldSeconds: parseInt(getVal('cfg-extend-hold-seconds', '30'), 10) || 30,
-      maxHoldExtensions: parseInt(getVal('cfg-extend-hold-max-extensions', '6'), 10) || 6,
+      extendHoldSeconds: intOr('cfg-extend-hold-seconds', 30),
+      maxHoldExtensions: intOr('cfg-extend-hold-max-extensions', 6),
     },
     grid: {
       ...(currentConfig?.grid || {}),
-      marginPerLayerUsdt: parseFloat(getVal('cfg-margin-layer', '3')) || 3,
-      maxTotalMarginPerCoin: parseFloat(getVal('cfg-max-margin', '50')) || 50,
-      totalLayers: parseInt(getVal('cfg-total-layers', '25')) || 25,
-      layerSpacingPct: parseFloat(getVal('cfg-layer-spacing', '1.2')) || 1.2,
+      marginPerLayerUsdt: numOr('cfg-margin-layer', 3),
+      maxTotalMarginPerCoin: numOr('cfg-max-margin', 50),
+      totalLayers: Math.max(1, intOr('cfg-total-layers', 25)),
+      layerSpacingPct: numOr('cfg-layer-spacing', 1.2),
       maxConcurrentCoins: unifiedMaxCoins,
-      martingaleMultiplier: parseFloat(getVal('cfg-martingale', '1.1')) || 1.1,
+      martingaleMultiplier: numOr('cfg-martingale', 1.1),
       sizingType: getVal('cfg-grid-sizing-type', 'GEOMETRIC'),
-      arithmeticStepPct: parseFloat(getVal('cfg-grid-arithmetic-step', '25')) || 25,
-      maxMarginPerLayerCap: parseFloat(getVal('cfg-grid-max-margin-cap', '55')) || 55,
-      minLayerFillDelaySeconds: Math.max(0, parseInt(getVal('cfg-grid-layer-delay-sec', '10'), 10) || 0),
+      arithmeticStepPct: numOr('cfg-grid-arithmetic-step', 25),
+      maxMarginPerLayerCap: numOr('cfg-grid-max-margin-cap', 55),
+      minLayerFillDelaySeconds: Math.max(0, intOr('cfg-grid-layer-delay-sec', 10)),
       deployAllLayersAtOnce: !!document.getElementById('cfg-grid-deploy-all-layers')?.checked,
     },
     apiKey: (getVal('cfg-api-key', '') || '').trim(),
     apiSecret: (getVal('cfg-api-secret', '') || '').trim(),
     risk: {
-      maxDailyLossUsdt: parseFloat(getVal('cfg-risk-max-daily-loss', '30')) || 0,
-      minSafetyBalanceUsdt: parseFloat(getVal('cfg-risk-min-balance', '15')) || 0,
+      maxDailyLossUsdt: numOr('cfg-risk-max-daily-loss', 30),
+      minSafetyBalanceUsdt: numOr('cfg-risk-min-balance', 15),
     },
     schedule: {
       ...(currentConfig?.schedule || {}),
@@ -6072,24 +6236,24 @@ function getSettingsFormData() {
       notifyOnEmergency: !!document.getElementById('cfg-tg-on-emergency')?.checked,
       notifyOnAutoBlacklist: !!document.getElementById('cfg-tg-on-autobl')?.checked,
       notifyOnReversal: !!document.getElementById('cfg-tg-on-reversal')?.checked,
-      heartbeatIntervalHours: parseInt(getVal('cfg-tg-heartbeat-hours', '6'), 10) || 0,
+      heartbeatIntervalHours: intOr('cfg-tg-heartbeat-hours', 0),
     },
     momentumLong: {
       enabled: !!document.getElementById('cfg-long-enabled')?.checked,
-      minSurgePct: parseFloat(getVal('cfg-long-min-surge', '3.0')) || 3.0,
-      minVolRatio: parseFloat(getVal('cfg-long-min-vol-ratio', '4.0')) || 4.0,
+      minSurgePct: numOr('cfg-long-min-surge', 3.0),
+      minVolRatio: numOr('cfg-long-min-vol-ratio', 4.0),
       maxRsiFilterEnabled: !!document.getElementById('cfg-long-max-rsi-enabled')?.checked,
-      maxRsi1m: parseFloat(getVal('cfg-long-max-rsi', '80')) || 80,
-      maxFundingRatePct: parseFloat(getVal('cfg-long-max-funding', '0.05')) ?? 0.05,
-      marginUsdt: parseFloat(getVal('cfg-long-margin', '3')) || 3,
-      leverage: parseInt(getVal('cfg-long-leverage', '5')) || 5,
-      takeProfitPct: parseFloat(getVal('cfg-long-tp', '6.0')) || 6.0,
+      maxRsi1m: numOr('cfg-long-max-rsi', 80),
+      maxFundingRatePct: numOr('cfg-long-max-funding', 0.05),
+      marginUsdt: numOr('cfg-long-margin', 3),
+      leverage: Math.max(1, intOr('cfg-long-leverage', 5)),
+      takeProfitPct: numOr('cfg-long-tp', 6.0),
       trailingTpEnabled: !!document.getElementById('cfg-long-trailing-enabled')?.checked,
-      trailingActivationPct: parseFloat(getVal('cfg-long-trailing-activation', '1.5')) || 1.5,
-      trailingCallbackPct: parseFloat(getVal('cfg-long-trailing-callback', '0.8')) || 0.8,
-      stopLossPct: parseFloat(getVal('cfg-long-sl', '2.5')) || 2.5,
-      maxHoldMinutes: parseInt(getVal('cfg-long-max-hold', '60')) || 60,
-      cooldownMinutes: parseInt(getVal('cfg-long-cooldown', '15')) || 15,
+      trailingActivationPct: numOr('cfg-long-trailing-activation', 1.5),
+      trailingCallbackPct: numOr('cfg-long-trailing-callback', 0.8),
+      stopLossPct: numOr('cfg-long-sl', 2.5),
+      maxHoldMinutes: intOr('cfg-long-max-hold', 60),
+      cooldownMinutes: intOr('cfg-long-cooldown', 15),
     },
   };
 }

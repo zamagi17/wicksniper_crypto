@@ -114,7 +114,7 @@ export class DatabaseService {
         // 2. Tabel State Posisi & Saldo
         await client.query(`
           CREATE TABLE IF NOT EXISTS wicksniper_state (
-            id INT PRIMARY KEY DEFAULT 1,
+            id SERIAL PRIMARY KEY,
             virtual_balance NUMERIC DEFAULT 245,
             active_positions JSONB DEFAULT '[]'::jsonb,
             spikes_today INT DEFAULT 0,
@@ -239,7 +239,7 @@ export class DatabaseService {
           );
           CREATE INDEX IF NOT EXISTS idx_wicksniper_users_username ON wicksniper_users (username);
 
-          -- Migrasi aman Multi-User ke State, Trades & Snapshots
+          -- Migrasi aman Multi-User ke State, Trades, Spikes & Snapshots
           ALTER TABLE wicksniper_state ADD COLUMN IF NOT EXISTS user_id VARCHAR(64) DEFAULT 'admin';
           UPDATE wicksniper_state SET user_id = 'admin' WHERE user_id IS NULL;
           DO $$
@@ -249,12 +249,24 @@ export class DatabaseService {
             ) THEN
               ALTER TABLE wicksniper_state ADD CONSTRAINT uq_wicksniper_state_user_id UNIQUE (user_id);
             END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_class WHERE relname = 'wicksniper_state_id_seq' AND relkind = 'S'
+            ) THEN
+              CREATE SEQUENCE wicksniper_state_id_seq;
+            END IF;
+            PERFORM setval('wicksniper_state_id_seq', COALESCE((SELECT MAX(id) FROM wicksniper_state), 0) + 1, false);
+            ALTER TABLE wicksniper_state ALTER COLUMN id SET DEFAULT nextval('wicksniper_state_id_seq');
+            ALTER SEQUENCE wicksniper_state_id_seq OWNED BY wicksniper_state.id;
           END $$;
 
           ALTER TABLE wicksniper_trades ADD COLUMN IF NOT EXISTS user_id VARCHAR(64) DEFAULT 'admin';
+          UPDATE wicksniper_trades SET user_id = 'admin' WHERE user_id IS NULL;
           CREATE INDEX IF NOT EXISTS idx_wicksniper_trades_user_id ON wicksniper_trades (user_id);
 
+          UPDATE wicksniper_spikes SET user_id = 'admin' WHERE user_id IS NULL;
+
           ALTER TABLE wicksniper_daily_snapshots ADD COLUMN IF NOT EXISTS user_id VARCHAR(64) DEFAULT 'admin';
+          UPDATE wicksniper_daily_snapshots SET user_id = 'admin' WHERE user_id IS NULL;
           CREATE INDEX IF NOT EXISTS idx_wicksniper_daily_snapshots_user_id ON wicksniper_daily_snapshots (user_id);
         `);
 
@@ -365,6 +377,70 @@ export class DatabaseService {
     }
   }
 
+  private safeJsonParse<T>(val: any, fallback: T): T {
+    if (val === null || val === undefined) return fallback;
+    if (typeof val !== 'string') return val as T;
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
+  private pushUserCondition(conditions: string[], values: any[], valIdx: number, userId?: string): number {
+    if (userId && userId !== 'ALL') {
+      if (userId === 'admin') {
+        conditions.push(`(user_id = $${valIdx++} OR user_id IS NULL)`);
+      } else {
+        conditions.push(`user_id = $${valIdx++}`);
+      }
+      values.push(userId);
+    }
+    return valIdx;
+  }
+
+  private mapDbTradeRow(r: any): ClosedTrade {
+    const parsedSnap = this.safeJsonParse<Record<string, any> | null>(r.paramsSnapshot, null);
+    return {
+      id: r.id,
+      userId: r.userId || 'admin',
+      symbol: r.symbol,
+      side: r.side,
+      entryPrice: parseFloat(r.entryPrice),
+      exitPrice: parseFloat(r.exitPrice),
+      qty: parseFloat(r.qty),
+      marginUsed: parseFloat(r.marginUsed),
+      realizedPnl: parseFloat(r.realizedPnl),
+      grossPnl: r.grossPnl !== null && r.grossPnl !== undefined ? parseFloat(r.grossPnl) : undefined,
+      fee: r.fee !== null && r.fee !== undefined ? parseFloat(r.fee) : undefined,
+      pnlPct: parseFloat(r.pnlPct),
+      durationSeconds: parseInt(r.durationSeconds, 10),
+      exitReason: r.exitReason,
+      isPaper: r.isPaper,
+      closedAt: r.closedAt,
+      timestamp: parseInt(r.timestamp, 10),
+      layersFilled: r.layersFilled || undefined,
+      strategyType: parsedSnap?.strategy || (parsedSnap?.smartMoneyFlowStatus ? 'SMART_MONEY' : undefined),
+      smartMoneyFlowStatus: parsedSnap?.smartMoneyFlowStatus || null,
+      slDescription: parsedSnap?.slDescription || null,
+      targetTpPrice: parsedSnap?.targetTpPrice || undefined,
+      targetTp2Price: parsedSnap?.targetTp2Price || undefined,
+      hardSlPrice: parsedSnap?.hardSlPrice || undefined,
+      highestPrice: r.highestPrice !== null && r.highestPrice !== undefined ? parseFloat(r.highestPrice) : (parsedSnap?.highestPrice !== undefined ? parseFloat(parsedSnap.highestPrice) : undefined),
+      lowestPrice: r.lowestPrice !== null && r.lowestPrice !== undefined ? parseFloat(r.lowestPrice) : (parsedSnap?.lowestPrice !== undefined ? parseFloat(parsedSnap.lowestPrice) : undefined),
+      mfePct: r.mfePct !== null && r.mfePct !== undefined ? parseFloat(r.mfePct) : (parsedSnap?.mfePct !== undefined ? parseFloat(parsedSnap.mfePct) : undefined),
+      maePct: r.maePct !== null && r.maePct !== undefined ? parseFloat(r.maePct) : (parsedSnap?.maePct !== undefined ? parseFloat(parsedSnap.maePct) : undefined),
+      entryReason: parsedSnap?.entryReason || parsedSnap?.signalReason || undefined,
+      btcTrendStatus: parsedSnap?.btcTrendStatus || undefined,
+      fundingRatePct: parsedSnap?.fundingRatePct !== undefined ? parseFloat(parsedSnap.fundingRatePct) : undefined,
+      priceChange24hPct: r.priceChange24hPct !== null && r.priceChange24hPct !== undefined ? parseFloat(r.priceChange24hPct) : (parsedSnap?.priceChange24hPct !== undefined ? Number(parsedSnap.priceChange24hPct) : (parsedSnap?.marketSnapshot?.priceChange24hPct !== undefined ? Number(parsedSnap.marketSnapshot.priceChange24hPct) : undefined)),
+      paramsSnapshot: parsedSnap || undefined,
+      marketSnapshot: parsedSnap?.marketSnapshot || undefined,
+      layersDetail: this.safeJsonParse(r.layersDetail, undefined),
+      postExit30m: this.safeJsonParse(r.postExit30m, undefined),
+    };
+  }
+
   // --- TRADES PERSISTENCE ---
   public async saveTrade(t: ClosedTrade): Promise<void> {
     if (!this.isConnected || !this.pool) return;
@@ -425,10 +501,7 @@ export class DatabaseService {
         conditions.push(`is_paper = $${valIdx++}`);
         params.push(isPaper);
       }
-      if (userId && userId !== 'ALL') {
-        conditions.push(`user_id = $${valIdx++}`);
-        params.push(userId);
-      }
+      valIdx = this.pushUserCondition(conditions, params, valIdx, userId);
       const whereMode = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       const res = await this.pool.query(
         `SELECT id, symbol, side, entry_price AS "entryPrice", exit_price AS "exitPrice",
@@ -450,47 +523,7 @@ export class DatabaseService {
          LIMIT $1;`,
         params
       );
-      return res.rows.map((r: any) => {
-        const parsedSnap = typeof r.paramsSnapshot === 'string' ? JSON.parse(r.paramsSnapshot) : r.paramsSnapshot || null;
-        return {
-          id: r.id,
-          userId: r.userId || 'admin',
-          symbol: r.symbol,
-          side: r.side,
-          entryPrice: parseFloat(r.entryPrice),
-          exitPrice: parseFloat(r.exitPrice),
-          qty: parseFloat(r.qty),
-          marginUsed: parseFloat(r.marginUsed),
-          realizedPnl: parseFloat(r.realizedPnl),
-          grossPnl: r.grossPnl !== null && r.grossPnl !== undefined ? parseFloat(r.grossPnl) : undefined,
-          fee: r.fee !== null && r.fee !== undefined ? parseFloat(r.fee) : undefined,
-          pnlPct: parseFloat(r.pnlPct),
-          durationSeconds: parseInt(r.durationSeconds, 10),
-          exitReason: r.exitReason,
-          isPaper: r.isPaper,
-          closedAt: r.closedAt,
-          timestamp: parseInt(r.timestamp, 10),
-          layersFilled: r.layersFilled || undefined,
-          strategyType: parsedSnap?.strategy || (parsedSnap?.smartMoneyFlowStatus ? 'SMART_MONEY' : undefined),
-          smartMoneyFlowStatus: parsedSnap?.smartMoneyFlowStatus || null,
-          slDescription: parsedSnap?.slDescription || null,
-          targetTpPrice: parsedSnap?.targetTpPrice || undefined,
-          targetTp2Price: parsedSnap?.targetTp2Price || undefined,
-          hardSlPrice: parsedSnap?.hardSlPrice || undefined,
-          highestPrice: r.highestPrice !== null && r.highestPrice !== undefined ? parseFloat(r.highestPrice) : (parsedSnap?.highestPrice !== undefined ? parseFloat(parsedSnap.highestPrice) : undefined),
-          lowestPrice: r.lowestPrice !== null && r.lowestPrice !== undefined ? parseFloat(r.lowestPrice) : (parsedSnap?.lowestPrice !== undefined ? parseFloat(parsedSnap.lowestPrice) : undefined),
-          mfePct: r.mfePct !== null && r.mfePct !== undefined ? parseFloat(r.mfePct) : (parsedSnap?.mfePct !== undefined ? parseFloat(parsedSnap.mfePct) : undefined),
-          maePct: r.maePct !== null && r.maePct !== undefined ? parseFloat(r.maePct) : (parsedSnap?.maePct !== undefined ? parseFloat(parsedSnap.maePct) : undefined),
-          entryReason: parsedSnap?.entryReason || parsedSnap?.signalReason || undefined,
-          btcTrendStatus: parsedSnap?.btcTrendStatus || undefined,
-          fundingRatePct: parsedSnap?.fundingRatePct !== undefined ? parseFloat(parsedSnap.fundingRatePct) : undefined,
-          priceChange24hPct: r.priceChange24hPct !== null && r.priceChange24hPct !== undefined ? parseFloat(r.priceChange24hPct) : (parsedSnap?.priceChange24hPct !== undefined ? Number(parsedSnap.priceChange24hPct) : (parsedSnap?.marketSnapshot?.priceChange24hPct !== undefined ? Number(parsedSnap.marketSnapshot.priceChange24hPct) : undefined)),
-          paramsSnapshot: parsedSnap,
-          marketSnapshot: parsedSnap?.marketSnapshot || null,
-          layersDetail: typeof r.layersDetail === 'string' ? JSON.parse(r.layersDetail) : r.layersDetail || null,
-          postExit30m: typeof r.postExit30m === 'string' ? JSON.parse(r.postExit30m) : r.postExit30m || null,
-        };
-      });
+      return res.rows.map((r: any) => this.mapDbTradeRow(r));
     } catch (e: any) {
       console.error('[Database] Gagal load trades dari DB:', e.message);
       return [];
@@ -524,51 +557,14 @@ export class DatabaseService {
                 post_exit_30m AS "postExit30m",
                 highest_price AS "highestPrice", lowest_price AS "lowestPrice",
                 mfe_pct AS "mfePct", mae_pct AS "maePct",
-                price_change_24h_pct AS "priceChange24hPct"
+                price_change_24h_pct AS "priceChange24hPct",
+                user_id AS "userId"
          FROM wicksniper_trades
          WHERE id = $1 LIMIT 1;`,
         [tradeId]
       );
       if (!res.rows || res.rows.length === 0) return null;
-      const r = res.rows[0];
-      const parsedSnap = typeof r.paramsSnapshot === 'string' ? JSON.parse(r.paramsSnapshot) : r.paramsSnapshot || null;
-      return {
-        id: r.id,
-        symbol: r.symbol,
-        side: r.side,
-        entryPrice: parseFloat(r.entryPrice),
-        exitPrice: parseFloat(r.exitPrice),
-        qty: parseFloat(r.qty),
-        marginUsed: parseFloat(r.marginUsed),
-        realizedPnl: parseFloat(r.realizedPnl),
-        grossPnl: r.grossPnl !== null && r.grossPnl !== undefined ? parseFloat(r.grossPnl) : undefined,
-        fee: r.fee !== null && r.fee !== undefined ? parseFloat(r.fee) : undefined,
-        pnlPct: parseFloat(r.pnlPct),
-        durationSeconds: parseInt(r.durationSeconds, 10),
-        exitReason: r.exitReason,
-        isPaper: r.isPaper,
-        closedAt: r.closedAt,
-        timestamp: parseInt(r.timestamp, 10),
-        layersFilled: r.layersFilled || undefined,
-        strategyType: parsedSnap?.strategy || (parsedSnap?.smartMoneyFlowStatus ? 'SMART_MONEY' : undefined),
-        smartMoneyFlowStatus: parsedSnap?.smartMoneyFlowStatus || null,
-        slDescription: parsedSnap?.slDescription || null,
-        targetTpPrice: parsedSnap?.targetTpPrice || undefined,
-        targetTp2Price: parsedSnap?.targetTp2Price || undefined,
-        hardSlPrice: parsedSnap?.hardSlPrice || undefined,
-        highestPrice: r.highestPrice !== null && r.highestPrice !== undefined ? parseFloat(r.highestPrice) : (parsedSnap?.highestPrice !== undefined ? parseFloat(parsedSnap.highestPrice) : undefined),
-        lowestPrice: r.lowestPrice !== null && r.lowestPrice !== undefined ? parseFloat(r.lowestPrice) : (parsedSnap?.lowestPrice !== undefined ? parseFloat(parsedSnap.lowestPrice) : undefined),
-        mfePct: r.mfePct !== null && r.mfePct !== undefined ? parseFloat(r.mfePct) : (parsedSnap?.mfePct !== undefined ? parseFloat(parsedSnap.mfePct) : undefined),
-        maePct: r.maePct !== null && r.maePct !== undefined ? parseFloat(r.maePct) : (parsedSnap?.maePct !== undefined ? parseFloat(parsedSnap.maePct) : undefined),
-        entryReason: parsedSnap?.entryReason || parsedSnap?.signalReason || undefined,
-        btcTrendStatus: parsedSnap?.btcTrendStatus || undefined,
-        fundingRatePct: parsedSnap?.fundingRatePct !== undefined ? parseFloat(parsedSnap.fundingRatePct) : undefined,
-        priceChange24hPct: r.priceChange24hPct !== null && r.priceChange24hPct !== undefined ? parseFloat(r.priceChange24hPct) : (parsedSnap?.priceChange24hPct !== undefined ? Number(parsedSnap.priceChange24hPct) : (parsedSnap?.marketSnapshot?.priceChange24hPct !== undefined ? Number(parsedSnap.marketSnapshot.priceChange24hPct) : undefined)),
-        paramsSnapshot: parsedSnap,
-        marketSnapshot: parsedSnap?.marketSnapshot || null,
-        layersDetail: typeof r.layersDetail === 'string' ? JSON.parse(r.layersDetail) : r.layersDetail || null,
-        postExit30m: typeof r.postExit30m === 'string' ? JSON.parse(r.postExit30m) : r.postExit30m || null,
-      };
+      return this.mapDbTradeRow(res.rows[0]);
     } catch (e: any) {
       console.error('[Database] Gagal getTradeById:', e.message);
       return null;
@@ -595,10 +591,7 @@ export class DatabaseService {
         conditions.push(`is_paper = $${valIdx++}`);
         params.push(isPaper);
       }
-      if (userId && userId !== 'ALL') {
-        conditions.push(`user_id = $${valIdx++}`);
-        params.push(userId);
-      }
+      valIdx = this.pushUserCondition(conditions, params, valIdx, userId);
       const whereMode = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
       const res = await this.pool.query(
@@ -646,10 +639,7 @@ export class DatabaseService {
         conditions.push(`is_paper = $${valIdx++}`);
         params.push(isPaper);
       }
-      if (userId && userId !== 'ALL') {
-        conditions.push(`user_id = $${valIdx++}`);
-        params.push(userId);
-      }
+      valIdx = this.pushUserCondition(conditions, params, valIdx, userId);
       const whereMode = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       const res = await this.pool.query(
         `SELECT DISTINCT to_char(to_timestamp(timestamp / 1000) AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS trade_date
@@ -675,10 +665,7 @@ export class DatabaseService {
         conditions.push(`is_paper = $${valIdx++}`);
         params.push(isPaper);
       }
-      if (userId && userId !== 'ALL') {
-        conditions.push(`user_id = $${valIdx++}`);
-        params.push(userId);
-      }
+      valIdx = this.pushUserCondition(conditions, params, valIdx, userId);
       const whereClause = `WHERE ${conditions.join(' AND ')}`;
       const res = await this.pool.query(
         `SELECT id, symbol, side, entry_price AS "entryPrice", exit_price AS "exitPrice",
@@ -699,31 +686,7 @@ export class DatabaseService {
          ORDER BY timestamp ASC;`,
         params
       );
-      return res.rows.map((r: any) => {
-        const parsedSnap = typeof r.paramsSnapshot === 'string' ? JSON.parse(r.paramsSnapshot) : r.paramsSnapshot || null;
-        return {
-          id: r.id,
-          userId: r.userId || 'admin',
-          symbol: r.symbol,
-          side: r.side,
-          entryPrice: parseFloat(r.entryPrice),
-          exitPrice: parseFloat(r.exitPrice),
-          qty: parseFloat(r.qty),
-          marginUsed: parseFloat(r.marginUsed),
-          realizedPnl: parseFloat(r.realizedPnl),
-          grossPnl: r.grossPnl != null ? parseFloat(r.grossPnl) : undefined,
-          fee: r.fee != null ? parseFloat(r.fee) : undefined,
-          pnlPct: parseFloat(r.pnlPct),
-          durationSeconds: parseInt(r.durationSeconds, 10),
-          exitReason: r.exitReason,
-          isPaper: r.isPaper,
-          closedAt: r.closedAt,
-          timestamp: parseInt(r.timestamp, 10),
-          layersFilled: r.layersFilled,
-          paramsSnapshot: parsedSnap,
-          layersDetail: typeof r.layersDetail === 'string' ? JSON.parse(r.layersDetail) : r.layersDetail || null,
-        };
-      });
+      return res.rows.map((r: any) => this.mapDbTradeRow(r));
     } catch (e: any) {
       console.error('[Database] Gagal getTradesBetween:', e.message);
       return [];
@@ -740,10 +703,7 @@ export class DatabaseService {
         conditions.push(`is_paper = $${valIdx++}`);
         params.push(isPaper);
       }
-      if (userId && userId !== 'ALL') {
-        conditions.push(`user_id = $${valIdx++}`);
-        params.push(userId);
-      }
+      valIdx = this.pushUserCondition(conditions, params, valIdx, userId);
       const whereMode = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       const res = await this.pool.query(
         `SELECT 
@@ -804,13 +764,21 @@ export class DatabaseService {
     }
   }
 
-  public async clearAllTrades(): Promise<void> {
+  public async clearAllTrades(userId: string = 'admin', paperOnly: boolean = true): Promise<void> {
     if (!this.isConnected || !this.pool) return;
     try {
-      await this.pool.query('TRUNCATE TABLE wicksniper_trades;');
-      console.log('[Database] 🧹 Tabel wicksniper_trades berhasil dibersihkan.');
+      const conditions: string[] = [];
+      const params: any[] = [];
+      let valIdx = 1;
+      if (paperOnly) {
+        conditions.push(`is_paper = TRUE`);
+      }
+      valIdx = this.pushUserCondition(conditions, params, valIdx, userId);
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      await this.pool.query(`DELETE FROM wicksniper_trades ${whereClause};`, params);
+      console.log(`[Database] 🧹 Riwayat trade ${paperOnly ? 'PAPER ' : ''}user ${userId} berhasil dibersihkan.`);
     } catch (e: any) {
-      console.error('[Database] Gagal truncate trades:', e.message);
+      console.error('[Database] Gagal hapus trades:', e.message);
     }
   }
 
@@ -863,8 +831,10 @@ export class DatabaseService {
   public async loadRecentSpikes(limit: number = 50, userId?: string): Promise<SpikeAlert[]> {
     if (!this.isConnected || !this.pool) return [];
     try {
-      const whereClause = userId ? `WHERE user_id = $2` : '';
-      const params = userId ? [limit, userId] : [limit];
+      const conditions: string[] = [];
+      const params: any[] = [limit];
+      this.pushUserCondition(conditions, params, 2, userId);
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       const res = await this.pool.query(
         `SELECT id, symbol,
                 start_price AS "startPrice",
@@ -893,8 +863,8 @@ export class DatabaseService {
         status: r.status as SpikeAlert['status'],
         skipReason: r.skipReason || undefined,
         timestamp: parseInt(r.timestamp, 10),
-        paramsSnapshot: typeof r.paramsSnapshot === 'string' ? JSON.parse(r.paramsSnapshot) : r.paramsSnapshot || undefined,
-        simResult: typeof r.simResult === 'string' ? JSON.parse(r.simResult) : r.simResult || undefined,
+        paramsSnapshot: this.safeJsonParse(r.paramsSnapshot, undefined),
+        simResult: this.safeJsonParse(r.simResult, undefined),
       }));
     } catch (e: any) {
       console.error('[Database] Gagal load spikes dari DB:', e.message);
@@ -924,10 +894,7 @@ export class DatabaseService {
       const values: any[] = [];
       let valIdx = 1;
 
-      if (options.userId && options.userId !== 'ALL') {
-        conditions.push(`user_id = $${valIdx++}`);
-        values.push(options.userId);
-      }
+      valIdx = this.pushUserCondition(conditions, values, valIdx, options.userId);
 
       if (options.symbol && options.symbol.trim() !== '') {
         conditions.push(`symbol ILIKE $${valIdx++}`);
@@ -985,47 +952,7 @@ export class DatabaseService {
         queryValues
       );
 
-      const trades: ClosedTrade[] = res.rows.map((r: any) => {
-        const parsedSnap = typeof r.paramsSnapshot === 'string' ? JSON.parse(r.paramsSnapshot) : r.paramsSnapshot || null;
-        return {
-          id: r.id,
-          userId: r.userId || 'admin',
-          symbol: r.symbol,
-          side: r.side,
-          entryPrice: parseFloat(r.entryPrice),
-          exitPrice: parseFloat(r.exitPrice),
-          qty: parseFloat(r.qty),
-          marginUsed: parseFloat(r.marginUsed),
-          realizedPnl: parseFloat(r.realizedPnl),
-          grossPnl: r.grossPnl !== null && r.grossPnl !== undefined ? parseFloat(r.grossPnl) : undefined,
-          fee: r.fee !== null && r.fee !== undefined ? parseFloat(r.fee) : undefined,
-          pnlPct: parseFloat(r.pnlPct),
-          durationSeconds: parseInt(r.durationSeconds, 10),
-          exitReason: r.exitReason,
-          isPaper: r.isPaper,
-          closedAt: r.closedAt,
-          timestamp: parseInt(r.timestamp, 10),
-          layersFilled: r.layersFilled || undefined,
-          strategyType: parsedSnap?.strategy || (parsedSnap?.smartMoneyFlowStatus ? 'SMART_MONEY' : undefined),
-          smartMoneyFlowStatus: parsedSnap?.smartMoneyFlowStatus || null,
-          slDescription: parsedSnap?.slDescription || null,
-          targetTpPrice: parsedSnap?.targetTpPrice || undefined,
-          targetTp2Price: parsedSnap?.targetTp2Price || undefined,
-          hardSlPrice: parsedSnap?.hardSlPrice || undefined,
-          highestPrice: r.highestPrice !== null && r.highestPrice !== undefined ? parseFloat(r.highestPrice) : (parsedSnap?.highestPrice !== undefined ? parseFloat(parsedSnap.highestPrice) : undefined),
-          lowestPrice: r.lowestPrice !== null && r.lowestPrice !== undefined ? parseFloat(r.lowestPrice) : (parsedSnap?.lowestPrice !== undefined ? parseFloat(parsedSnap.lowestPrice) : undefined),
-          mfePct: r.mfePct !== null && r.mfePct !== undefined ? parseFloat(r.mfePct) : (parsedSnap?.mfePct !== undefined ? parseFloat(parsedSnap.mfePct) : undefined),
-          maePct: r.maePct !== null && r.maePct !== undefined ? parseFloat(r.maePct) : (parsedSnap?.maePct !== undefined ? parseFloat(parsedSnap.maePct) : undefined),
-          entryReason: parsedSnap?.entryReason || parsedSnap?.signalReason || undefined,
-          btcTrendStatus: parsedSnap?.btcTrendStatus || undefined,
-          fundingRatePct: parsedSnap?.fundingRatePct !== undefined ? parseFloat(parsedSnap.fundingRatePct) : undefined,
-          priceChange24hPct: r.priceChange24hPct !== null && r.priceChange24hPct !== undefined ? parseFloat(r.priceChange24hPct) : (parsedSnap?.priceChange24hPct !== undefined ? Number(parsedSnap.priceChange24hPct) : (parsedSnap?.marketSnapshot?.priceChange24hPct !== undefined ? Number(parsedSnap.marketSnapshot.priceChange24hPct) : undefined)),
-          paramsSnapshot: parsedSnap,
-          marketSnapshot: parsedSnap?.marketSnapshot || null,
-          layersDetail: typeof r.layersDetail === 'string' ? JSON.parse(r.layersDetail) : r.layersDetail || null,
-          postExit30m: typeof r.postExit30m === 'string' ? JSON.parse(r.postExit30m) : r.postExit30m || null,
-        };
-      });
+      const trades: ClosedTrade[] = res.rows.map((r: any) => this.mapDbTradeRow(r));
 
       return { trades, total, page, totalPages };
     } catch (e: any) {
@@ -1061,7 +988,11 @@ export class DatabaseService {
       let valIdx = 1;
 
       if (options.userId) {
-        conditions.push(`user_id = $${valIdx++}`);
+        if (options.userId === 'admin') {
+          conditions.push(`(user_id = $${valIdx++} OR user_id IS NULL)`);
+        } else {
+          conditions.push(`user_id = $${valIdx++}`);
+        }
         values.push(options.userId);
       }
 
@@ -1114,13 +1045,15 @@ export class DatabaseService {
         status: r.status as SpikeAlert['status'],
         skipReason: r.skipReason || undefined,
         timestamp: parseInt(r.timestamp, 10),
-        paramsSnapshot: typeof r.paramsSnapshot === 'string' ? JSON.parse(r.paramsSnapshot) : r.paramsSnapshot || undefined,
-        simResult: typeof r.simResult === 'string' ? JSON.parse(r.simResult) : r.simResult || undefined,
+        paramsSnapshot: this.safeJsonParse(r.paramsSnapshot, undefined),
+        simResult: this.safeJsonParse(r.simResult, undefined),
       }));
 
       let simStats = { totalSkipped: 0, savedSlCount: 0, missedTpCount: 0, trackingCount: 0, timeoutCount: 0 };
       try {
-        const statsWhere = options.userId ? `WHERE user_id = $1` : '';
+        const statsWhere = options.userId
+          ? (options.userId === 'admin' ? `WHERE (user_id = $1 OR user_id IS NULL)` : `WHERE user_id = $1`)
+          : '';
         const statsParams = options.userId ? [options.userId] : [];
         const statsRes = await this.pool.query(
           `SELECT 
@@ -1154,7 +1087,9 @@ export class DatabaseService {
   public async getSpikesCount(userId?: string): Promise<number> {
     if (!this.isConnected || !this.pool) return 0;
     try {
-      const whereClause = userId ? `WHERE user_id = $1` : '';
+      const whereClause = userId
+        ? (userId === 'admin' ? `WHERE (user_id = $1 OR user_id IS NULL)` : `WHERE user_id = $1`)
+        : '';
       const params = userId ? [userId] : [];
       const res = await this.pool.query(`SELECT COUNT(*)::int AS total FROM wicksniper_spikes ${whereClause};`, params);
       return res.rows[0]?.total || 0;
@@ -1343,10 +1278,7 @@ export class DatabaseService {
         conditions.push(`trading_mode = $${valIdx++}`);
         params.push(tradingMode);
       }
-      if (userId && userId !== 'ALL') {
-        conditions.push(`user_id = $${valIdx++}`);
-        params.push(userId);
-      }
+      valIdx = this.pushUserCondition(conditions, params, valIdx, userId);
 
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
       params.push(limit);
@@ -1396,14 +1328,17 @@ export class DatabaseService {
         worstTradeSymbol: r.worstTradeSymbol || undefined,
         worstTradePnl: r.worstTradePnl != null ? parseFloat(r.worstTradePnl) : undefined,
         spikesDetected: r.spikesDetected != null ? parseInt(r.spikesDetected, 10) : 0,
-        strategyBreakdown: typeof r.strategyBreakdown === 'string' ? JSON.parse(r.strategyBreakdown) : (r.strategyBreakdown || undefined),
-        details: typeof r.details === 'string' ? JSON.parse(r.details) : (r.details || undefined),
+        strategyBreakdown: this.safeJsonParse(r.strategyBreakdown, undefined),
+        details: this.safeJsonParse(r.details, undefined),
         timestamp: parseInt(r.timestamp, 10),
         createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString(),
       }));
     } catch (e: any) {
       console.error('[Database] Gagal load daily snapshots dari DB:', e.message);
-      return this.dailySnapshotsMemory.slice(0, limit);
+      let filtered = this.dailySnapshotsMemory;
+      if (tradingMode) filtered = filtered.filter((s) => s.tradingMode === tradingMode);
+      if (userId && userId !== 'ALL') filtered = filtered.filter((s) => (s.userId || 'admin') === userId);
+      return filtered.slice(0, limit);
     }
   }
 
@@ -1425,7 +1360,7 @@ export class DatabaseService {
         role: r.role,
         displayName: r.displayName,
         status: r.status,
-        config: typeof r.config === 'string' ? JSON.parse(r.config) : r.config,
+        config: this.safeJsonParse(r.config, {} as BotConfig),
         virtualBalance: parseFloat(r.virtualBalance || '1000'),
         createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString(),
         updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : new Date().toISOString(),
@@ -1455,7 +1390,7 @@ export class DatabaseService {
         role: r.role,
         displayName: r.displayName,
         status: r.status,
-        config: typeof r.config === 'string' ? JSON.parse(r.config) : r.config,
+        config: this.safeJsonParse(r.config, {} as BotConfig),
         virtualBalance: parseFloat(r.virtualBalance || '1000'),
         createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString(),
         updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : new Date().toISOString(),
@@ -1485,7 +1420,7 @@ export class DatabaseService {
         role: r.role,
         displayName: r.displayName,
         status: r.status,
-        config: typeof r.config === 'string' ? JSON.parse(r.config) : r.config,
+        config: this.safeJsonParse(r.config, {} as BotConfig),
         virtualBalance: parseFloat(r.virtualBalance || '1000'),
         createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString(),
         updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : new Date().toISOString(),
@@ -1584,12 +1519,19 @@ export class DatabaseService {
     }
   }
 
-  public async getDailySnapshotByDate(date: string, tradingMode: string): Promise<DailySnapshot | null> {
-    const list = await this.getDailySnapshots(10, tradingMode);
+  public async getDailySnapshotByDate(date: string, tradingMode: string, userId?: string): Promise<DailySnapshot | null> {
+    const list = await this.getDailySnapshots(10, tradingMode, userId);
     return list.find((s) => s.date === date && s.tradingMode === tradingMode) || null;
   }
 
   public async close(): Promise<void> {
+    const pendingUserIds = new Set<string>([
+      ...this.stateWriteTimers.keys(),
+      ...this.stateWriteQueues.keys(),
+    ]);
+    if (pendingUserIds.size > 0) {
+      await Promise.all(Array.from(pendingUserIds).map((uid) => this.flushStateWrite(uid))).catch(() => {});
+    }
     if (this.pool) {
       await this.pool.end();
       this.pool = null;

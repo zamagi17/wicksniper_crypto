@@ -343,7 +343,7 @@ app.get('/api/symbols', async (req, res) => {
   }
 });
 
-app.get('/api/status', attachAuthIfPresent, (req, res) => {
+app.get('/api/status', requireAuth, (req, res) => {
   const targetEngine = getTargetEngine(req);
   res.json(targetEngine.getStatus());
 });
@@ -438,7 +438,7 @@ app.get('/api/smart-money/metrics', requireAuth, (req, res) => {
   }
 });
 
-app.get('/api/smart-money/analyze/:symbol', async (req, res) => {
+app.get('/api/smart-money/analyze/:symbol', requireAuth, async (req, res) => {
   try {
     const symbol = req.params.symbol;
     const targetEngine = getTargetEngine(req);
@@ -519,13 +519,13 @@ app.post('/api/backtest/clear-cache', requireAuth, (req, res) => {
 });
 
 
-app.get('/api/logs', (req, res) => {
+app.get('/api/logs', requireAuth, (req, res) => {
   const targetEngine = getTargetEngine(req);
   const targetUserId = targetEngine ? targetEngine.getUserId() : 'admin';
   res.json(logger.getLogs(targetUserId));
 });
 
-app.get('/api/trades', attachAuthIfPresent, async (req, res) => {
+app.get('/api/trades', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const page = parseInt(String(req.query.page || '1'), 10) || 1;
   const limit = parseInt(String(req.query.limit || '20'), 10) || 20;
@@ -580,26 +580,31 @@ app.get('/api/trades', attachAuthIfPresent, async (req, res) => {
   return res.json({ success: true, trades, total, page, totalPages });
 });
 
-app.get('/api/trades/:id/post-exit-30m', async (req, res) => {
+app.get('/api/trades/:id/post-exit-30m', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const { id } = req.params;
+  const targetEngine = getTargetEngine(req);
+  const targetUserId = targetEngine.getUserId();
   try {
-    let trade = engine.getClosedTrades().find((t) => t.id === id);
+    let trade = targetEngine.getClosedTrades().find((t) => t.id === id);
     if (!trade && db.isConnected) {
-      trade = (await db.getTradeById(id)) || undefined;
+      const dbTrade = await db.getTradeById(id);
+      if (dbTrade && (dbTrade.userId || 'admin') === targetUserId) {
+        trade = dbTrade;
+      }
     }
     if (!trade) {
       return res.status(404).json({ success: false, message: 'Trade tidak ditemukan' });
     }
 
-    const snapshot = await engine.fetchPostExitSnapshot(trade);
+    const snapshot = await targetEngine.fetchPostExitSnapshot(trade);
     return res.json({ success: true, snapshot, tradeId: trade.id, symbol: trade.symbol });
   } catch (e: any) {
     return res.status(500).json({ success: false, message: e.message });
   }
 });
 
-app.get('/api/spikes', async (req, res) => {
+app.get('/api/spikes', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const targetEngine = getTargetEngine(req);
   const targetUserId = targetEngine ? targetEngine.getUserId() : 'admin';
@@ -673,7 +678,7 @@ app.post('/api/blacklist/remove', requireAuth, (req, res) => {
   }
 });
 
-app.get('/api/daily-snapshots', attachAuthIfPresent, async (req, res) => {
+app.get('/api/daily-snapshots', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '30'), 10) || 30));
   const mode = req.query.mode as string | undefined;
@@ -692,7 +697,7 @@ app.get('/api/daily-snapshots', attachAuthIfPresent, async (req, res) => {
   return res.json({ success: true, snapshots: list.slice(0, limit) });
 });
 
-app.post('/api/daily-snapshots/trigger', attachAuthIfPresent, async (req, res) => {
+app.post('/api/daily-snapshots/trigger', requireAuth, async (req, res) => {
   try {
     const todayWib = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date());
     const targetDate = (req.body?.date as string) || todayWib;
@@ -710,7 +715,7 @@ app.get('/api/ping', async (req, res) => {
   return res.json({ success: true, pingMs });
 });
 
-app.get('/api/coin-performance', attachAuthIfPresent, async (req, res) => {
+app.get('/api/coin-performance', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   try {
     const targetEngine = getTargetEngine(req);
@@ -721,20 +726,45 @@ app.get('/api/coin-performance', attachAuthIfPresent, async (req, res) => {
   }
 });
 
-// WebSocket Realtime Broadcaster
-wss.on('connection', (ws) => {
-  // Kirim initial state & safe config
-  ws.send(JSON.stringify({ type: 'STATUS', data: engine.getStatus(), userId: 'admin' }));
-  ws.send(JSON.stringify({ type: 'CONFIG', data: getSafeConfig(engine.getConfig()), userId: 'admin' }));
-  ws.send(JSON.stringify({ type: 'LOGS', data: logger.getLogs() }));
+// WebSocket Realtime Broadcaster (Authenticated per-user / profile)
+wss.on('connection', (ws, req) => {
+  try {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const token = reqUrl.searchParams.get('token') || (req.headers['x-auth-token'] as string) || null;
+    const session = getSession(token);
+    if (!session) {
+      ws.close(4401, 'Unauthorized');
+      return;
+    }
+
+    const requestedProfile = reqUrl.searchParams.get('profileId');
+    const targetUserId = session.role !== 'ADMIN'
+      ? session.userId
+      : (requestedProfile && engineManager.hasEngine(requestedProfile) ? requestedProfile : 'admin');
+    const targetEngine = engineManager.getEngine(targetUserId);
+
+    (ws as any).__wsAuth = { session, targetUserId };
+
+    // Kirim initial state, safe config, dan logs hanya untuk profil terotorisasi
+    ws.send(JSON.stringify({ type: 'STATUS', data: targetEngine.getStatus(), userId: targetUserId }));
+    ws.send(JSON.stringify({ type: 'CONFIG', data: getSafeConfig(targetEngine.getConfig()), userId: targetUserId }));
+    ws.send(JSON.stringify({ type: 'LOGS', data: logger.getLogs(targetUserId), userId: targetUserId }));
+  } catch {
+    ws.close(4401, 'Unauthorized');
+  }
 });
 
 function broadcast(type: string, data: any, userId?: string) {
   const payload = JSON.stringify({ type, data, userId });
   wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
+    const auth = (client as any).__wsAuth as { session: UserSession; targetUserId: string } | undefined;
+    if (!auth || client.readyState !== WebSocket.OPEN) return;
+    if (userId) {
+      if (auth.targetUserId !== userId) return;
+    } else if (auth.session.role !== 'ADMIN') {
+      return;
     }
+    client.send(payload);
   });
 }
 
@@ -749,6 +779,15 @@ engineManager.onEngineConfig((userId, config) => {
 logger.onLog((log) => {
   broadcast('LOG', log, log.userId);
 });
+
+const shutdown = async () => {
+  try {
+    await db.close();
+  } catch {}
+  process.exit(0);
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : (engine.getConfig().server?.port || 3005);
 

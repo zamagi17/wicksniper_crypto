@@ -153,10 +153,89 @@ body {
   border-radius: 4px;
   padding: 2px 6px;
   line-height: 1.3;
-  max-width: 240px;
+  max-width: 320px;
   word-break: break-word;
   white-space: normal;
   display: block;
+}
+
+.radar-check-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  max-width: 340px;
+  margin-top: 2px;
+}
+
+.radar-check-chip {
+  font-size: 9.5px;
+  line-height: 1.25;
+  padding: 1.5px 5px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.radar-check-chip.fail {
+  color: #ff6b6b;
+  background: rgba(255, 69, 58, 0.14);
+  border: 1px solid rgba(255, 69, 58, 0.38);
+  font-weight: 600;
+}
+
+.radar-check-chip.pass {
+  color: #6ee7b7;
+  background: rgba(46, 213, 115, 0.09);
+  border: 1px solid rgba(46, 213, 115, 0.25);
+}
+
+.radar-check-chip.off {
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.radar-audit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px;
+  margin: 8px 0 14px;
+}
+
+.radar-audit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  border: 1px solid var(--border-color);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.radar-audit-card.fail {
+  border-color: rgba(255, 69, 58, 0.45);
+  background: rgba(255, 69, 58, 0.08);
+}
+
+.radar-audit-card.pass {
+  border-color: rgba(46, 213, 115, 0.32);
+  background: rgba(46, 213, 115, 0.06);
+}
+
+.radar-audit-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+
+.radar-audit-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 /* --- RADAR SIMULATION / SHADOW TRADING SUMMARY & BADGES --- */

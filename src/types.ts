@@ -509,6 +509,17 @@ export interface SpikeSimResult {
   isBepTriggered?: boolean;
 }
 
+export interface SpikeFilterCheck {
+  key: string;
+  label: string;
+  enabled: boolean;
+  passed: boolean;
+  skippedCheck?: boolean;
+  actual: string;
+  threshold: string;
+  reason?: string;
+}
+
 export interface SpikeAlert {
   id: string;
   userId?: string;
