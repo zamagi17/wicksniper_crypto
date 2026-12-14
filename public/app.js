@@ -1650,7 +1650,7 @@ function renderBtcFilter(btc) {
   const guardLabel = document.getElementById('btc-guard-label');
 
   const activeCfg = currentConfig || (() => {
-    try { return JSON.parse(localStorage.getItem('wicksniper_config') || '{}'); } catch (e) { return {}; }
+    try { return JSON.parse(localStorage.getItem('wicksniper_config_' + getActiveProfileId()) || '{}'); } catch (e) { return {}; }
   })();
   const isAntiMartingaleStrat = activeCfg?.triggerStrategy === 'WICK_SNIPER_ANTI_MARTINGALE';
   const isWickSniperFree = (activeCfg?.triggerStrategy === 'WICK_SNIPER' || isAntiMartingaleStrat || !activeCfg?.triggerStrategy) && !activeCfg?.scanner?.btcTrendFilterEnabled;
@@ -6264,7 +6264,7 @@ async function reloadConfigFromServer() {
     if (fresh && fresh.exit) {
       currentConfig = fresh;
       try {
-        localStorage.setItem('wicksniper_config', JSON.stringify(fresh));
+        localStorage.setItem('wicksniper_config_' + getActiveProfileId(), JSON.stringify(fresh));
         localStorage.removeItem('wicksniper_settings_draft');
       } catch (e) {}
       populateSettingsForm(fresh);
@@ -7439,7 +7439,7 @@ async function openBacktestModal() {
       if (fresh && fresh.exit) {
         currentConfig = fresh;
         try {
-          localStorage.setItem('wicksniper_config', JSON.stringify(fresh));
+          localStorage.setItem('wicksniper_config_' + getActiveProfileId(), JSON.stringify(fresh));
         } catch (e) {}
       }
     } catch (e) {}
@@ -7460,7 +7460,7 @@ async function resetBacktestParams() {
     if (fresh && fresh.exit) {
       currentConfig = fresh;
       try {
-        localStorage.setItem('wicksniper_config', JSON.stringify(fresh));
+        localStorage.setItem('wicksniper_config_' + getActiveProfileId(), JSON.stringify(fresh));
       } catch (e) {}
     }
   } catch (err) {
@@ -7790,7 +7790,7 @@ document.addEventListener('visibilitychange', () => {
         if (fresh && fresh.exit) {
           currentConfig = fresh;
           try {
-            localStorage.setItem('wicksniper_config', JSON.stringify(fresh));
+            localStorage.setItem('wicksniper_config_' + getActiveProfileId(), JSON.stringify(fresh));
           } catch (e) {}
           const modal = document.getElementById('settings-modal');
           const isModalOpen = modal && modal.classList.contains('open');

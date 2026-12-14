@@ -5978,7 +5978,7 @@ export class WickSniperEngine {
 
       const finalBtcSnap = this.snapshotBtcTrend(pos.btcTrendStatus || pos.paramsSnapshot?.btcTrendStatus);
       const trade: ClosedTrade = {
-        id: Math.random().toString(36).substring(2, 9),
+        id: `${this.userId}_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`,
         symbol: pos.symbol,
         side: pos.side,
         entryPrice: parseFloat(binanceFutures.formatPrice(pos.symbol, pos.avgEntryPrice)),

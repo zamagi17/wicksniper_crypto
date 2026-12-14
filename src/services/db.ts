@@ -450,6 +450,7 @@ export class DatabaseService {
            id, symbol, side, entry_price, exit_price, qty, margin_used, realized_pnl, pnl_pct, duration_seconds, exit_reason, is_paper, closed_at, timestamp, params_snapshot, layers_detail, fee, gross_pnl, layers_filled, post_exit_30m, highest_price, lowest_price, mfe_pct, mae_pct, price_change_24h_pct, user_id
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
          ON CONFLICT (id) DO UPDATE SET 
+           params_snapshot = COALESCE(EXCLUDED.params_snapshot, wicksniper_trades.params_snapshot),
            post_exit_30m = COALESCE(EXCLUDED.post_exit_30m, wicksniper_trades.post_exit_30m),
            highest_price = COALESCE(EXCLUDED.highest_price, wicksniper_trades.highest_price),
            lowest_price = COALESCE(EXCLUDED.lowest_price, wicksniper_trades.lowest_price),
