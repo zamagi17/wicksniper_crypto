@@ -270,6 +270,20 @@ export class DatabaseService {
           CREATE INDEX IF NOT EXISTS idx_wicksniper_daily_snapshots_user_id ON wicksniper_daily_snapshots (user_id);
         `);
 
+        // 8. Tabel Sesi Login (Persistent Session Store - tahan restart/deploy)
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS wicksniper_sessions (
+            token VARCHAR(128) PRIMARY KEY,
+            user_id VARCHAR(64) NOT NULL,
+            username VARCHAR(64) NOT NULL,
+            role VARCHAR(16) NOT NULL,
+            display_name VARCHAR(128) NOT NULL,
+            expires_at BIGINT NOT NULL,
+            created_at BIGINT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_wicksniper_sessions_user_id ON wicksniper_sessions (user_id);
+        `);
+
         this.isConnected = true;
         console.log('[Database] ✅ Berhasil terhubung ke PostgreSQL (tabel wicksniper_*)!');
         return true;
@@ -1523,6 +1537,72 @@ export class DatabaseService {
   public async getDailySnapshotByDate(date: string, tradingMode: string, userId?: string): Promise<DailySnapshot | null> {
     const list = await this.getDailySnapshots(10, tradingMode, userId);
     return list.find((s) => s.date === date && s.tradingMode === tradingMode) || null;
+  }
+
+  // --- SESSION PERSISTENCE (login tahan restart/deploy) ---
+  public async saveSession(token: string, session: { userId: string; username: string; role: string; displayName: string; expiresAt: number }): Promise<void> {
+    if (!this.isConnected || !this.pool) return;
+    try {
+      await this.pool.query(
+        `INSERT INTO wicksniper_sessions (token, user_id, username, role, display_name, expires_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (token) DO UPDATE SET expires_at = EXCLUDED.expires_at;`,
+        [token, session.userId, session.username, session.role, session.displayName, session.expiresAt, Date.now()]
+      );
+    } catch (e: any) {
+      console.warn('[Database] Gagal menyimpan sesi login:', e.message);
+    }
+  }
+
+  public async updateSessionExpiry(token: string, expiresAt: number): Promise<void> {
+    if (!this.isConnected || !this.pool) return;
+    try {
+      await this.pool.query('UPDATE wicksniper_sessions SET expires_at = $2 WHERE token = $1;', [token, expiresAt]);
+    } catch (e: any) {
+      console.warn('[Database] Gagal memperpanjang sesi login:', e.message);
+    }
+  }
+
+  public async deleteSession(token: string): Promise<void> {
+    if (!this.isConnected || !this.pool) return;
+    try {
+      await this.pool.query('DELETE FROM wicksniper_sessions WHERE token = $1;', [token]);
+    } catch (e: any) {
+      console.warn('[Database] Gagal menghapus sesi login:', e.message);
+    }
+  }
+
+  public async loadActiveSessions(): Promise<Array<{ token: string; userId: string; username: string; role: 'ADMIN' | 'USER'; displayName: string; expiresAt: number }>> {
+    if (!this.isConnected || !this.pool) return [];
+    try {
+      const now = Date.now();
+      await this.pool.query('DELETE FROM wicksniper_sessions WHERE expires_at <= $1;', [now]);
+      const res = await this.pool.query('SELECT token, user_id, username, role, display_name, expires_at FROM wicksniper_sessions;');
+      return res.rows.map((r: any) => ({
+        token: r.token,
+        userId: r.user_id,
+        username: r.username,
+        role: r.role,
+        displayName: r.display_name,
+        expiresAt: Number(r.expires_at),
+      }));
+    } catch (e: any) {
+      console.warn('[Database] Gagal memuat sesi login:', e.message);
+      return [];
+    }
+  }
+
+  public async deleteSessionsByUserId(userId: string, exceptToken?: string): Promise<void> {
+    if (!this.isConnected || !this.pool) return;
+    try {
+      if (exceptToken) {
+        await this.pool.query('DELETE FROM wicksniper_sessions WHERE user_id = $1 AND token <> $2;', [userId, exceptToken]);
+      } else {
+        await this.pool.query('DELETE FROM wicksniper_sessions WHERE user_id = $1;', [userId]);
+      }
+    } catch (e: any) {
+      console.warn('[Database] Gagal menghapus sesi berdasarkan user:', e.message);
+    }
   }
 
   public async close(): Promise<void> {

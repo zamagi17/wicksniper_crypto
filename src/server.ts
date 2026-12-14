@@ -30,11 +30,13 @@ export interface UserSession {
   role: 'ADMIN' | 'USER';
   displayName: string;
   expiresAt: number;
+  lastExtendAt?: number;
 }
 
 // Sesi Token Login (Token -> UserSession)
 const activeSessions = new Map<string, UserSession>();
-const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000; // Sesi aktif selama 7 hari
+const SESSION_DURATION_MS = (Number(process.env.SESSION_DURATION_DAYS) || 30) * 24 * 60 * 60 * 1000; // Durasi sesi (default 30 hari, atur via env SESSION_DURATION_DAYS)
+const SESSION_EXTEND_INTERVAL_MS = 6 * 60 * 60 * 1000; // Sliding session: perpanjang tiap 6 jam aktivitas
 const loginAttempts = new Map<string, { count: number; windowStartedAt: number; blockedUntil: number }>();
 const LOGIN_ATTEMPT_LIMIT = 5;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -53,9 +55,34 @@ function getSession(token?: string | null): UserSession | null {
   if (!session) return null;
   if (Date.now() > session.expiresAt) {
     activeSessions.delete(token);
+    db.deleteSession(token).catch(() => {});
     return null;
   }
   return session;
+}
+
+/**
+ * Sliding session: perpanjang masa aktif sesi saat ada aktivitas (API/WebSocket),
+ * maksimal sekali per SESSION_EXTEND_INTERVAL_MS agar tidak membebani DB.
+ */
+function touchSession(token: string | null | undefined, session: UserSession): void {
+  if (!token) return;
+  const now = Date.now();
+  if (now - (session.lastExtendAt || 0) < SESSION_EXTEND_INTERVAL_MS) return;
+  session.expiresAt = now + SESSION_DURATION_MS;
+  session.lastExtendAt = now;
+  db.updateSessionExpiry(token, session.expiresAt).catch(() => {});
+}
+
+/**
+ * Cabut semua sesi seorang user dari memory + DB (mis. ganti password / hapus user),
+ * opsional kecuali token yang sedang aktif agar pemohon tidak langsung logout.
+ */
+function purgeUserSessions(userId: string, exceptToken?: string | null): void {
+  for (const [tok, sess] of activeSessions) {
+    if (sess.userId === userId && tok !== exceptToken) activeSessions.delete(tok);
+  }
+  db.deleteSessionsByUserId(userId, exceptToken || undefined).catch(() => {});
 }
 
 function isValidToken(token?: string | null): boolean {
@@ -81,6 +108,7 @@ function requireAuth(req: express.Request, res: express.Response, next: express.
   const token = extractToken(req);
   const session = getSession(token);
   if (session) {
+    touchSession(token, session);
     (req as any).user = session;
     return next();
   }
@@ -183,13 +211,16 @@ app.post('/api/auth/login', async (req, res) => {
 
   loginAttempts.delete(clientIp);
   const token = generateToken();
-  activeSessions.set(token, {
+  const newSession: UserSession = {
     userId: user.id,
     username: user.username,
     role: user.role,
     displayName: user.displayName,
     expiresAt: Date.now() + SESSION_DURATION_MS,
-  });
+    lastExtendAt: Date.now(),
+  };
+  activeSessions.set(token, newSession);
+  await db.saveSession(token, newSession);
 
   logger.log('SUCCESS', `🔓 Login berhasil: ${user.displayName} (@${user.username}) [${user.role}]. Sesi otentikasi aktif.`);
   return res.json({
@@ -209,6 +240,7 @@ app.get('/api/auth/check', (req, res) => {
   const token = extractToken(req);
   const session = getSession(token);
   if (session) {
+    touchSession(token, session);
     return res.json({
       success: true,
       authenticated: true,
@@ -227,6 +259,7 @@ app.post('/api/auth/logout', (req, res) => {
   const token = extractToken(req);
   if (token) {
     activeSessions.delete(token);
+    db.deleteSession(token).catch(() => {});
   }
   return res.json({ success: true, message: 'Logout berhasil. Dashboard terkunci.' });
 });
@@ -246,6 +279,8 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
     if (session.userId === 'admin') {
       await engine.changePassword(newPassword);
     }
+    // Cabut semua sesi lain user ini, sesi ini tetap aktif
+    purgeUserSessions(session.userId, extractToken(req));
     return res.json({ success: true, message: 'Password dashboard berhasil diubah! Simpan password baru Anda.' });
   } catch (err: any) {
     return res.status(400).json({ success: false, message: err.message });
@@ -319,6 +354,8 @@ app.delete('/api/users/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     await engineManager.deleteUserProfile(id);
+    // Cabut semua sesi login user yang dihapus
+    purgeUserSessions(id);
     return res.json({ success: true, message: `Profil R&D ${id} berhasil dihapus.` });
   } catch (err: any) {
     return res.status(400).json({ success: false, message: err.message });
@@ -736,6 +773,7 @@ wss.on('connection', (ws, req) => {
       ws.close(4401, 'Unauthorized');
       return;
     }
+    touchSession(token, session);
 
     const requestedProfile = reqUrl.searchParams.get('profileId');
     const targetUserId = session.role !== 'ADMIN'
@@ -799,5 +837,13 @@ server.listen(PORT, HOST, async () => {
 
   // Auto-init multi-user manager & start engines
   await engineManager.init();
+
+  // Pulihkan sesi login dari PostgreSQL agar tidak logout setelah restart/deploy
+  const restoredSessions = await db.loadActiveSessions();
+  for (const s of restoredSessions) activeSessions.set(s.token, s);
+  if (restoredSessions.length) {
+    console.log(`[Auth] ♻️ ${restoredSessions.length} sesi login dipulihkan dari database.`);
+  }
+
   await engine.start();
 });
