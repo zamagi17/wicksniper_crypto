@@ -147,6 +147,8 @@ export class WickSniperEngine {
   private symbolConsecutiveLosses: Map<string, number> = new Map(); // Pelacak kekalahan beruntun per simbol
   private priceMomentum: Map<string, { price: number; time: number }[]> = new Map();
   private closingSymbols: Set<string> = new Set();
+  private partialTpInFlight: Set<string> = new Set();
+  private ladderStepInFlight: Set<string> = new Set();
   private syncingTpSymbols: Set<string> = new Set();
   private pyramidingSymbols: Set<string> = new Set();
   private deployingQueueSymbols: Set<string> = new Set();
@@ -343,7 +345,14 @@ export class WickSniperEngine {
     return this.userId;
   }
 
+  private syncRealtimeWatchSymbols(): void {
+    const syms = new Set<string>(this.activePositions.keys());
+    for (const s of this.pendingSignals.keys()) syms.add(s);
+    binanceFutures.updateRealtimeWatchSymbols(this.userId, Array.from(syms));
+  }
+
   private async persistState(): Promise<void> {
+    this.syncRealtimeWatchSymbols();
     await db.saveState(this.virtualBalance, Array.from(this.activePositions.values()), this.spikesDetectedToday, this.userId).catch(() => {});
   }
 
@@ -387,6 +396,10 @@ export class WickSniperEngine {
         minRsiCooldownMinutes: 10,
         maxRsi1m: 0,
         maxRsiCooldownMinutes: 10,
+        smartTraderFilterEnabled: true,
+        smartTraderMinLongPct: 55,
+        smartTraderBlockIfUnavailable: true,
+        smartTraderCooldownMinutes: 5,
         minVolRatio: 0,
         minVolRatioCooldownMinutes: 5,
         maxVolRatio: 20,
@@ -643,6 +656,13 @@ export class WickSniperEngine {
           this.onPriceTick(tickers);
         });
       }),
+      binanceFutures.onRealtimePrice((symbol: string, price: number) => {
+        if (this.isDisposed) return;
+        if (!this.activePositions.has(symbol) && !this.pendingSignals.has(symbol)) return;
+        userLogContext.run(this.userId, () => {
+          this.onPriceTick([{ s: symbol, c: String(price) }]);
+        });
+      }),
       binanceFutures.onOrderTradeUpdate((order: any) => {
         if (this.isDisposed) return;
         userLogContext.run(this.userId, () => {
@@ -761,6 +781,7 @@ export class WickSniperEngine {
           }
         }
       }
+      this.syncRealtimeWatchSymbols();
       await this.syncTradesFromDb();
       const dbSpikes = await db.loadRecentSpikes(50, this.userId);
       if (dbSpikes.length > 0) {
@@ -968,6 +989,7 @@ export class WickSniperEngine {
     this.isRunning = false;
     this.scanner.stop();
     this.smartMoneyScanner.stop();
+    binanceFutures.updateRealtimeWatchSymbols(this.userId, []);
     if (this.tickInterval) {
       clearInterval(this.tickInterval);
       this.tickInterval = null;
@@ -1228,6 +1250,11 @@ export class WickSniperEngine {
       const checkEmaPre = !alert.isExhaustion && !isAntiMartingaleLong && !!scannerCfg?.emaTrendFilterEnabled && alert.surgePct > 0;
       const checkTradeGap = scannerCfg?.tradeGapFilterEnabled !== false;
       const checkLiveSpread = this.config.tradingMode === 'LIVE' && (scannerCfg?.maxSpreadPct ?? 0) > 0;
+      const shouldFetchSmartTrader = (isAntiMartingaleLong || this.config.triggerStrategy === 'WICK_SNIPER') && (scannerCfg?.smartTraderFilterEnabled !== false);
+      const smartTraderMinPct = scannerCfg?.smartTraderMinLongPct ?? 55;
+      const smartTraderBlockIfUnavailable = scannerCfg?.smartTraderBlockIfUnavailable !== false;
+      const smartTraderCooldownMinutes = scannerCfg?.smartTraderCooldownMinutes ?? 5;
+      const smPeriod = this.config.smartMoney?.period || '5m';
 
       // Evaluasi seluruh data indikator & filter pasar secara paralel agar cepat dan seluruh parameter teraudit lengkap (anti false-analisa)
       const [
@@ -1237,6 +1264,7 @@ export class WickSniperEngine {
         emaTrendRes,
         recentTradesRes,
         spreadRes,
+        fastSmRes,
       ] = await Promise.all([
         this.fetchMarketIndicators(symbol, alert.currentPrice).catch((e: any) => {
           logger.log('INFO', `[INDICATOR CHECK] Lewati cek indikator cepat ${symbol}: ${e.message}`);
@@ -1300,6 +1328,9 @@ export class WickSniperEngine {
         checkLiveSpread
           ? binanceFutures.getOrderbookSpread(symbol).catch(() => null)
           : Promise.resolve(null),
+        shouldFetchSmartTrader
+          ? binanceFutures.getFastSmartTraderMetrics(symbol, smPeriod).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
       let indicators: any = initialIndicators;
@@ -1307,11 +1338,17 @@ export class WickSniperEngine {
       const scannerMaxRsi1m = scannerCfg?.maxRsi1m;
       const hasMinRsi = minRsi1m !== undefined && minRsi1m > 0;
       const hasMaxRsi = scannerMaxRsi1m !== undefined && scannerMaxRsi1m > 0;
+      const minVolCfg = scannerCfg?.minVolRatio ?? 0;
+      const maxVolCfg = scannerCfg?.maxVolRatio ?? 0;
+      const hasVolFilterCfg = minVolCfg > 0 || maxVolCfg > 0;
 
-      // Retry cepat 1x jika RSI 1m wajib diperiksa namun belum terhitung
-      if (!alert.isExhaustion && (hasMinRsi || hasMaxRsi) && (!indicators || indicators.rsi1m === undefined)) {
+      // Retry cepat 1x jika RSI 1m atau Vol Ratio 1m wajib diperiksa namun belum terhitung
+      if (!alert.isExhaustion && (
+        ((hasMinRsi || hasMaxRsi) && (!indicators || indicators.rsi1m === undefined)) ||
+        (hasVolFilterCfg && (!indicators || indicators.volRatio === undefined))
+      )) {
         await new Promise((r) => setTimeout(r, 350));
-        indicators = await this.fetchMarketIndicators(symbol, alert.currentPrice).catch(() => indicators);
+        indicators = await this.fetchMarketIndicators(symbol, alert.currentPrice, true).catch(() => indicators);
       }
 
       const longCfg = this.config.momentumLong;
@@ -1334,6 +1371,10 @@ export class WickSniperEngine {
         && indicators?.rsi1m !== undefined
         && indicators.rsi1m > maxRsi1m;
       const simulationSide: 'SHORT' | 'LONG' = (isMomentumLongCandidate || isAntiMartingaleLong) ? 'LONG' : 'SHORT';
+      const smartTraderFilterOn = !isMomentumLongCandidate && shouldFetchSmartTrader;
+      const preEntrySmFlowStatus: SmartMoneyFlowStatus | null = (smartTraderFilterOn && fastSmRes)
+        ? this.buildPreEntrySmartMoneyFlowStatus(fastSmRes, simulationSide, smartTraderMinPct, alert.currentPrice)
+        : null;
 
       const qualityRes = (!alert.isExhaustion && scannerCfg?.tradeQualityScoringEnabled)
         ? await this.calculateTradeQualityScore(symbol, alert, indicators)
@@ -1481,14 +1522,27 @@ export class WickSniperEngine {
         const minVol = scannerCfg?.minVolRatio ?? 0;
         const maxVol = scannerCfg?.maxVolRatio ?? 0;
         const hasVolFilter = minVol > 0 || maxVol > 0;
-        const failMinVol = minVol > 0 && vr !== undefined && vr < minVol;
-        const failMaxVol = maxVol > 0 && vr !== undefined && vr > maxVol;
-        const passVol = !failMinVol && !failMaxVol;
         const threshVolStr = !hasVolFilter
           ? 'Nonaktif'
           : (minVol > 0 && maxVol > 0 ? `${minVol}x – ${maxVol}x` : minVol > 0 ? `≥ ${minVol}x` : `≤ ${maxVol}x`);
-        if (failMinVol) failedCooldowns.push(scannerCfg?.minVolRatioCooldownMinutes ?? defaultCooldownMins ?? 5);
-        if (failMaxVol) failedCooldowns.push(scannerCfg?.maxVolRatioCooldownMinutes ?? defaultCooldownMins ?? 10);
+        let passVol = true;
+        let volReason: string | undefined;
+        if (hasVolFilter && vr === undefined) {
+          passVol = false;
+          volReason = 'Vol Ratio 1m gagal dihitung (proteksi blind entry)';
+          failedCooldowns.push(3);
+        } else {
+          const failMinVol = minVol > 0 && vr !== undefined && vr < minVol;
+          const failMaxVol = maxVol > 0 && vr !== undefined && vr > maxVol;
+          passVol = !failMinVol && !failMaxVol;
+          if (failMinVol) {
+            failedCooldowns.push(scannerCfg?.minVolRatioCooldownMinutes ?? defaultCooldownMins ?? 5);
+            volReason = `Volume tipis ${actualVrStr} < ${minVol}x`;
+          } else if (failMaxVol) {
+            failedCooldowns.push(scannerCfg?.maxVolRatioCooldownMinutes ?? defaultCooldownMins ?? 10);
+            volReason = `Breakout volume ${actualVrStr} > ${maxVol}x`;
+          }
+        }
         filterChecks.push({
           key: 'volRatio',
           label: 'Vol Ratio 1m',
@@ -1496,9 +1550,7 @@ export class WickSniperEngine {
           passed: passVol,
           actual: actualVrStr,
           threshold: threshVolStr,
-          reason: !passVol
-            ? (failMinVol ? `Volume tipis ${actualVrStr} < ${minVol}x` : `Breakout volume ${actualVrStr} > ${maxVol}x`)
-            : undefined,
+          reason: volReason,
         });
       }
 
@@ -1720,6 +1772,55 @@ export class WickSniperEngine {
         });
       }
 
+      // 13b. Smart Trader Flow Pre-Entry Gate (Wick Sniper SHORT & Anti-Martingale LONG)
+      if (!isMomentumLongCandidate && (isAntiMartingaleLong || this.config.triggerStrategy === 'WICK_SNIPER')) {
+        const isStFilterOn = scannerCfg?.smartTraderFilterEnabled !== false;
+        const stThreshStr = isStFilterOn ? `≥ ${smartTraderMinPct}% ${simulationSide}` : 'Nonaktif';
+        if (!isStFilterOn) {
+          filterChecks.push({
+            key: 'smartTrader',
+            label: 'Smart Trader',
+            enabled: false,
+            passed: true,
+            actual: '-',
+            threshold: stThreshStr,
+          });
+        } else if (!preEntrySmFlowStatus) {
+          const passUnavailable = !smartTraderBlockIfUnavailable;
+          if (!passUnavailable) failedCooldowns.push(smartTraderCooldownMinutes);
+          filterChecks.push({
+            key: 'smartTrader',
+            label: 'Smart Trader',
+            enabled: true,
+            passed: passUnavailable,
+            actual: passUnavailable ? 'N/A (Bypass)' : 'N/A',
+            threshold: stThreshStr,
+            reason: !passUnavailable ? 'Smart Trader Flow tidak tersedia / gagal diambil (Blokir Keamanan Aktif)' : undefined,
+          });
+        } else {
+          const stLongPct = (preEntrySmFlowStatus.smartTraderLongRatio ?? 0) * 100;
+          const stShortPct = (preEntrySmFlowStatus.smartTraderShortRatio ?? 0) * 100;
+          const stSamePct = simulationSide === 'LONG' ? stLongPct : stShortPct;
+          const stOppPct = simulationSide === 'LONG' ? stShortPct : stLongPct;
+          const oppSide = simulationSide === 'LONG' ? 'SHORT' : 'LONG';
+          const isReversed = preEntrySmFlowStatus.reversalDetected === true;
+          const isWeak = stSamePct < smartTraderMinPct;
+          const passSt = !isReversed && !isWeak;
+          if (!passSt) failedCooldowns.push(smartTraderCooldownMinutes);
+          filterChecks.push({
+            key: 'smartTrader',
+            label: 'Smart Trader',
+            enabled: true,
+            passed: passSt,
+            actual: `${stSamePct.toFixed(0)}% ${simulationSide[0]} / ${stOppPct.toFixed(0)}% ${oppSide[0]}`,
+            threshold: stThreshStr,
+            reason: isReversed
+              ? `Smart Trader berbalik ${oppSide} (${stOppPct.toFixed(0)}% ${oppSide[0]} / ${stSamePct.toFixed(0)}% ${simulationSide[0]})`
+              : (isWeak ? `Smart Trader ${simulationSide} ${stSamePct.toFixed(0)}% < Min ${smartTraderMinPct}%` : undefined),
+          });
+        }
+      }
+
       // 14. Konfirmasi Ekor Atas / Pullback Mikro (Hanya tunggu 5-8s jika seluruh filter instan di atas sudah LOLOS!)
       let confirmedEntryPrice = alert.currentPrice;
       const checkPullback = !alert.isExhaustion && !isAntiMartingaleLong && !isMomentumLongCandidate && !!scannerCfg?.upperWickPullbackEnabled;
@@ -1813,12 +1914,49 @@ export class WickSniperEngine {
               actual: `-${actualPullbackPctStr}%`,
               threshold: `-${minPullbackPct}% ≤${maxWaitSec}s`,
             });
+
+            // Re-validasi Vol Ratio segar (bypass cache 8s) pasca tunggu pullback 5-12 detik
+            if (hasVolFilterCfg) {
+              const freshInd = await this.fetchMarketIndicators(symbol, confirmedEntryPrice, true).catch(() => null);
+              if (freshInd) {
+                indicators = freshInd;
+              }
+              const freshVr = freshInd?.volRatio;
+              const vrCheckItem = filterChecks.find((c) => c.key === 'volRatio');
+              const freshVrStr = freshVr !== undefined ? `${freshVr.toFixed(1)}x` : 'N/A';
+              if (freshVr === undefined) {
+                failedCooldowns.push(2);
+                if (vrCheckItem) {
+                  vrCheckItem.passed = false;
+                  vrCheckItem.actual = 'N/A';
+                  vrCheckItem.reason = 'Vol Ratio pasca-pullback gagal dihitung (proteksi blind entry)';
+                }
+              } else {
+                if (vrCheckItem) vrCheckItem.actual = freshVrStr;
+                const failMinFresh = minVolCfg > 0 && freshVr < minVolCfg;
+                const failMaxFresh = maxVolCfg > 0 && freshVr > maxVolCfg;
+                if (failMinFresh || failMaxFresh) {
+                  failedCooldowns.push(
+                    failMaxFresh
+                      ? (scannerCfg?.maxVolRatioCooldownMinutes ?? defaultCooldownMins ?? 10)
+                      : (scannerCfg?.minVolRatioCooldownMinutes ?? defaultCooldownMins ?? 5)
+                  );
+                  if (vrCheckItem) {
+                    vrCheckItem.passed = false;
+                    vrCheckItem.reason = failMaxFresh
+                      ? `Breakout volume pasca-pullback ${freshVrStr} > ${maxVolCfg}x`
+                      : `Volume pasca-pullback tipis ${freshVrStr} < ${minVolCfg}x`;
+                  }
+                }
+              }
+            }
           }
         }
       }
 
       alert.paramsSnapshot = {
         ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
+        ...(preEntrySmFlowStatus ? { smartMoneyFlowStatus: preEntrySmFlowStatus } : {}),
         priceChange24hPct: priceChange24h,
         filterChecks,
         marketSnapshot: {
@@ -2271,9 +2409,11 @@ export class WickSniperEngine {
       entryTrend: gridBtcSnap?.trend || 'SIDEWAYS',
       entryBtcPrice: gridBtcSnap?.btcPrice,
       btcTrendStatus: gridBtcSnap,
+      smartMoneyFlowStatus: alert?.paramsSnapshot?.smartMoneyFlowStatus,
       priceChange24hPct: initial24hChange,
       paramsSnapshot: {
         ...this.captureParamsSnapshot(),
+        ...(alert?.paramsSnapshot?.smartMoneyFlowStatus ? { smartMoneyFlowStatus: alert.paramsSnapshot.smartMoneyFlowStatus } : {}),
         strategy: strategyType,
         isExhaustion,
         exhaustionDetail,
@@ -2889,7 +3029,7 @@ export class WickSniperEngine {
       const symbol = t.s || t.symbol;
       const pos = this.activePositions.get(symbol);
       if (!pos) continue;
-      if (pos.status === 'CLOSING' || pos.status === 'CLOSED') continue;
+      if (pos.status === 'CLOSING' || pos.status === 'CLOSED' || this.closingSymbols.has(symbol)) continue;
 
       const currentPrice = parseFloat(t.c || t.p || t.price || '0');
       if (currentPrice <= 0) continue;
@@ -3125,12 +3265,15 @@ export class WickSniperEngine {
       }
 
       // Evaluasi Jalur Khusus Posisi LONG (Momentum / Squeeze)
+      const isLiveWatch = this.config.tradingMode === 'LIVE' && pos.strategyType !== 'MOMENTUM_LONG';
+      const minSlAgeMs = isLiveWatch ? 1500 : 0;
+      const minTpAgeMs = isLiveWatch ? 1000 : 0;
       if (isLong) {
         pos.highestPrice = Math.max(pos.highestPrice || currentPrice, currentPrice);
         const slAgeMs = Date.now() - pos.openedAt;
 
         // A. Hard Stop Loss & Auto-BEP untuk LONG
-        if (currentPrice <= pos.hardSlPrice && (pos.isAutoBepDone || slAgeMs >= 3000)) {
+        if (currentPrice <= pos.hardSlPrice && (pos.isAutoBepDone || slAgeMs >= minSlAgeMs)) {
           if (pos.isAutoBepDone) {
             const isLadder = (pos.ladderStepIndex || 0) > 0;
             if (isLadder) {
@@ -3204,7 +3347,8 @@ export class WickSniperEngine {
           pos.targetTp2Price = this.getLadderTargetPrice(pos, Math.min(totalSteps, currentStep + 1), totalSteps);
 
           const ladderAgeMs = pos.lastLadderStepAt ? (Date.now() - pos.lastLadderStepAt) : slAgeMs;
-          if (currentPrice >= stepTargetPrice && currentPrice > pos.avgEntryPrice && ladderAgeMs >= 1500) {
+          const minLongLadderWaitMs = pos.lastLadderStepAt ? 1000 : minTpAgeMs;
+          if (currentPrice >= stepTargetPrice && currentPrice > pos.avgEntryPrice && ladderAgeMs >= minLongLadderWaitMs) {
             if (currentStep >= totalSteps && trailingEnabled) {
               if (!pos.trailingTpActive) {
                 pos.trailingTpActive = true;
@@ -3222,15 +3366,15 @@ export class WickSniperEngine {
             }
           }
         } else if (!isAntiMartingaleLong) {
-          // 1. Dual Stage TP: Eksekusi TP 1 (Tutup Partial 50% & Kunci BEP) saat menyentuh target TP awal
-          if (this.config.exit.partialTpEnabled && !pos.partialTpDone && currentPrice >= pos.targetTpPrice && currentPrice > pos.avgEntryPrice && slAgeMs >= 3000) {
+          // 1. Dual Stage TP: Eksekusi TP 1 (Tutup Partial & Kunci BEP) saat menyentuh target TP awal
+          if (this.config.exit.partialTpEnabled && !pos.partialTpDone && currentPrice >= pos.targetTpPrice && currentPrice > pos.avgEntryPrice && slAgeMs >= minTpAgeMs) {
             const executed = await this.executeStage1PartialTp(pos, currentPrice);
             if (executed) continue;
           }
 
           // 2. Jika Stage 1 Partial TP sudah selesai dan harga menyentuh target Stage 2 TP:
           if (this.config.exit.partialTpEnabled && pos.partialTpDone) {
-            if (currentPrice >= pos.targetTpPrice && slAgeMs >= 3000) {
+            if (currentPrice >= pos.targetTpPrice && slAgeMs >= minTpAgeMs) {
               if (!trailingEnabled) {
                 logger.log('SUCCESS', `🎯 [STAGE 2 TP HIT] ${pos.symbol} LONG: Target TP2 tercapai di ${formatCryptoPrice(currentPrice)}. Menutup 100% sisa posisi!`, pos.symbol);
                 this.closePosition(pos, 'TAKE_PROFIT', currentPrice);
@@ -3257,7 +3401,7 @@ export class WickSniperEngine {
               ? (currentPrice >= pos.targetTpPrice && currentPrice > pos.avgEntryPrice)
               : (profitPct >= activationPct || currentPrice >= pos.targetTpPrice);
 
-            if (!pos.trailingTpActive && slAgeMs >= 3000 && shouldActivateTrailing) {
+            if (!pos.trailingTpActive && slAgeMs >= minTpAgeMs && shouldActivateTrailing) {
               pos.trailingTpActive = true;
               pos.trailingRunnerPrice = currentPrice;
               logger.log(
@@ -3306,7 +3450,7 @@ export class WickSniperEngine {
               }
             }
           } else if (!isLadderLong) {
-            if (currentPrice >= pos.targetTpPrice && slAgeMs >= 3000) {
+            if (currentPrice >= pos.targetTpPrice && slAgeMs >= minTpAgeMs) {
               this.closePosition(pos, 'TAKE_PROFIT', currentPrice);
               continue;
             }
@@ -3333,9 +3477,9 @@ export class WickSniperEngine {
 
       // 4. Evaluasi Kondisi Exit untuk SHORT:
       // A. HARD STOP LOSS (Proteksi Runaway Pump)
-      // Guard: Minimal 5 detik sejak posisi dibuka untuk menghindari false trigger akibat volatilitas awal
+      // Mode PAPER dievaluasi seketika (0ms); Mode LIVE diberi settle singkat agar order awal tersinkron
       const slAgeMs = Date.now() - pos.openedAt;
-      if (currentPrice >= pos.hardSlPrice && (pos.partialTpDone || pos.isAutoBepDone || slAgeMs >= 5000)) {
+      if (currentPrice >= pos.hardSlPrice && (pos.partialTpDone || pos.isAutoBepDone || slAgeMs >= minSlAgeMs)) {
         if (pos.partialTpDone || pos.isAutoBepDone) {
           const isLadder = (pos.ladderStepIndex || 0) > 0;
           if (isLadder) {
@@ -3413,7 +3557,8 @@ export class WickSniperEngine {
           pos.targetTpPrice = stepTargetPrice;
 
           const ladderAgeMs = pos.lastLadderStepAt ? (Date.now() - pos.lastLadderStepAt) : tradeAgeMs;
-          if (currentPrice <= stepTargetPrice && currentPrice < pos.avgEntryPrice && ladderAgeMs >= 1500) {
+          const minLadderWaitMs = pos.lastLadderStepAt ? 1000 : minTpAgeMs;
+          if (currentPrice <= stepTargetPrice && currentPrice < pos.avgEntryPrice && ladderAgeMs >= minLadderWaitMs) {
             const trailingAllowed = isSmPos
               ? (smCfg.trailingTpEnabled !== false)
               : !!this.config.exit?.trailingTpEnabled;
@@ -3438,8 +3583,8 @@ export class WickSniperEngine {
             const executed = await this.executeLadderStep(pos, currentPrice, currentStep, totalSteps);
             if (executed) continue;
           }
-        } else if (currentPrice <= pos.targetTpPrice && currentPrice < pos.avgEntryPrice && tradeAgeMs >= 3000) {
-          // 1. Dual Stage TP: Eksekusi TP 1 (Tutup Partial 50% & Kunci BEP) saat menyentuh target TP awal
+        } else if (currentPrice <= pos.targetTpPrice && currentPrice < pos.avgEntryPrice && tradeAgeMs >= minTpAgeMs) {
+          // 1. Dual Stage TP: Eksekusi TP 1 (Tutup Partial & Kunci BEP) saat menyentuh target TP awal
           if (this.config.exit.partialTpEnabled && !pos.partialTpDone && pos.totalQty > 0) {
             const executed = await this.executeStage1PartialTp(pos, currentPrice);
             if (executed) continue;
@@ -3496,7 +3641,7 @@ export class WickSniperEngine {
       const isTrailingActive = isSmShort
         ? (this.config.smartMoney?.trailingTpEnabled !== false && pos.trailingTpActive)
         : (this.config.exit.trailingTpEnabled && pos.trailingTpActive);
-      if (isTrailingActive && trailingAgeMs >= 3000) {
+      if (isTrailingActive && trailingAgeMs >= minTpAgeMs) {
         // Catat titik harga terendah runner (profit terdalam untuk posisi SHORT)
         pos.trailingRunnerPrice = Math.min(pos.trailingRunnerPrice || currentPrice, currentPrice);
 
@@ -3999,20 +4144,33 @@ export class WickSniperEngine {
    */
   private async executeStage1PartialTp(pos: ActivePosition, currentPrice: number): Promise<boolean> {
     if (pos.partialTpDone || pos.totalQty <= 0) return false;
+    if (this.partialTpInFlight.has(pos.symbol) || this.closingSymbols.has(pos.symbol)) return false;
+    this.partialTpInFlight.add(pos.symbol);
 
+    try {
     const isLong = pos.side === 'LONG';
     const isSmPos = pos.strategyType === 'SMART_MONEY';
     const exitCfg = this.config.exit;
     const ratio = exitCfg.partialTpRatio || 0.5;
 
     const desiredPartialQty = pos.totalQty * ratio;
-    const safePartialQty = parseFloat(binanceFutures.formatQty(pos.symbol, desiredPartialQty));
-    const remainingQty = parseFloat(binanceFutures.formatQty(pos.symbol, Math.max(0, pos.totalQty - safePartialQty)));
+    let safePartialQty = parseFloat(binanceFutures.formatQty(pos.symbol, desiredPartialQty));
+    let remainingQty = parseFloat(binanceFutures.formatQty(pos.symbol, Math.max(0, pos.totalQty - safePartialQty)));
 
     const prec = binanceFutures.getPrecision(pos.symbol);
     const minNotional = prec.minNotional || 5.0;
-    const notional = safePartialQty * currentPrice;
-    const remainingNotional = remainingQty * currentPrice;
+    let notional = safePartialQty * currentPrice;
+    let remainingNotional = remainingQty * currentPrice;
+
+    // Jika total posisi cukup untuk dibagi 2 (>= 2.05x minNotional) namun sisa < minNotional, sesuaikan porsi partial
+    if ((notional < minNotional * 0.95 || remainingNotional < minNotional * 0.95) && (pos.totalQty * currentPrice) >= minNotional * 2.05) {
+      const minSliceQty = (minNotional * 1.02) / currentPrice;
+      const adjustedPartial = Math.min(pos.totalQty - minSliceQty, Math.max(minSliceQty, desiredPartialQty));
+      safePartialQty = parseFloat(binanceFutures.formatQty(pos.symbol, adjustedPartial));
+      remainingQty = parseFloat(binanceFutures.formatQty(pos.symbol, Math.max(0, pos.totalQty - safePartialQty)));
+      notional = safePartialQty * currentPrice;
+      remainingNotional = remainingQty * currentPrice;
+    }
 
     // Guard Lot Size & Min Notional: Jangan pecah posisi jika sisa atau kuantitas tutup di bawah batas minimum Binance
     if (safePartialQty <= 0 || remainingQty <= 0 || notional < (minNotional * 0.95) || remainingNotional < (minNotional * 0.95)) {
@@ -4113,6 +4271,9 @@ export class WickSniperEngine {
     this.broadcastStatus();
     this.persistState();
     return true;
+    } finally {
+      this.partialTpInFlight.delete(pos.symbol);
+    }
   }
 
   /**
@@ -4337,6 +4498,10 @@ export class WickSniperEngine {
     totalSteps: number
   ): Promise<boolean> {
     if (pos.totalQty <= 0) return false;
+    if (this.ladderStepInFlight.has(pos.symbol) || this.closingSymbols.has(pos.symbol)) return false;
+    this.ladderStepInFlight.add(pos.symbol);
+
+    try {
 
     const isLong = pos.side === 'LONG';
     const smCfg = this.config.smartMoney || this.getDefaultSmartMoneyConfig();
@@ -4477,6 +4642,9 @@ export class WickSniperEngine {
     }
 
     return true;
+    } finally {
+      this.ladderStepInFlight.delete(pos.symbol);
+    }
   }
 
   /**
@@ -5457,6 +5625,10 @@ export class WickSniperEngine {
       minRsiCooldownMinutes: this.config.scanner?.minRsiCooldownMinutes,
       maxRsi1m: this.config.scanner?.maxRsi1m,
       maxRsiCooldownMinutes: this.config.scanner?.maxRsiCooldownMinutes,
+      smartTraderFilterEnabled: this.config.scanner?.smartTraderFilterEnabled !== false,
+      smartTraderMinLongPct: this.config.scanner?.smartTraderMinLongPct ?? 55,
+      smartTraderBlockIfUnavailable: this.config.scanner?.smartTraderBlockIfUnavailable !== false,
+      smartTraderCooldownMinutes: this.config.scanner?.smartTraderCooldownMinutes ?? 5,
       minVolRatio: this.config.scanner?.minVolRatio,
       minVolRatioCooldownMinutes: this.config.scanner?.minVolRatioCooldownMinutes,
       maxVolRatio: this.config.scanner?.maxVolRatio,
@@ -6389,7 +6561,7 @@ export class WickSniperEngine {
    * Dilengkapi single-flight request deduplication & shared cache (8 detik) agar sinkron antar Admin & RND serta hemat kuota API.
    * Menggunakan limit 25 klines sesuai sensitivitas parameter bot.
    */
-  public async fetchMarketIndicators(symbol: string, livePrice?: number): Promise<CachedMarketIndicators> {
+  public async fetchMarketIndicators(symbol: string, livePrice?: number, bypassCache: boolean = false): Promise<CachedMarketIndicators> {
     const now = Date.now();
 
     // 1. Bersihkan cache lama jika memori map melebihi 200 simbol
@@ -6400,24 +6572,26 @@ export class WickSniperEngine {
       }
     }
 
-    // 2. Ambil dari shared cache jika masih berlaku (TTL 8 detik)
-    const cached = sharedMarketIndicatorCache.get(symbol);
-    if (cached && now - cached.timestamp < 8000) {
-      if (cached.data.candle1m) {
-        this.candle1mCache.set(symbol, cached.data.candle1m);
+    // 2. Ambil dari shared cache jika masih berlaku (TTL 8 detik), kecuali bypassCache = true
+    if (!bypassCache) {
+      const cached = sharedMarketIndicatorCache.get(symbol);
+      if (cached && now - cached.timestamp < 8000) {
+        if (cached.data.candle1m) {
+          this.candle1mCache.set(symbol, cached.data.candle1m);
+        }
+        return cached.data;
       }
-      return cached.data;
-    }
 
-    // 3. Single-flight: Jika request ke Binance untuk simbol ini sedang berjalan (in-flight),
-    // tunggu request yang sama agar nilai RSI & Volume antar-profil 100% identik dan kuota API hemat.
-    const inFlight = sharedMarketIndicatorInFlight.get(symbol);
-    if (inFlight) {
-      const data = await inFlight;
-      if (data.candle1m) {
-        this.candle1mCache.set(symbol, data.candle1m);
+      // 3. Single-flight: Jika request ke Binance untuk simbol ini sedang berjalan (in-flight),
+      // tunggu request yang sama agar nilai RSI & Volume antar-profil 100% identik dan kuota API hemat.
+      const inFlight = sharedMarketIndicatorInFlight.get(symbol);
+      if (inFlight) {
+        const data = await inFlight;
+        if (data.candle1m) {
+          this.candle1mCache.set(symbol, data.candle1m);
+        }
+        return data;
       }
-      return data;
     }
 
     const fetchPromise = (async (): Promise<CachedMarketIndicators> => {
@@ -9144,6 +9318,69 @@ export class WickSniperEngine {
     telegram.notifyNewOrder(initialPos, this.config.tradingMode, 0, 0, spacingPct, parseFloat(actualEffectiveTpPct), parseFloat(actualEffectiveSlPct));
 
     this.broadcastStatus();
+  }
+
+  /**
+   * Membangun objek SmartMoneyFlowStatus awal dari metrik pre-entry (Wick Sniper SHORT & Anti-Martingale LONG)
+   */
+  private buildPreEntrySmartMoneyFlowStatus(
+    metrics: NonNullable<Awaited<ReturnType<typeof binanceFutures.getFastSmartTraderMetrics>>>,
+    targetSide: 'LONG' | 'SHORT',
+    minSameSidePct: number = 55,
+    livePrice?: number
+  ): SmartMoneyFlowStatus {
+    const isLong = targetSide === 'LONG';
+    const stLong = metrics.smartTraderLongRatio;
+    const stShort = metrics.smartTraderShortRatio;
+    const stSame = isLong ? stLong : stShort;
+    const stOpp = isLong ? stShort : stLong;
+    const stSamePct = stSame * 100;
+    const stOppPct = stOpp * 100;
+    const oppName = isLong ? 'SHORT' : 'LONG';
+    const stReversal = stOpp >= 0.58;
+    const stAligned = stSamePct >= minSameSidePct && stSame >= 0.52 && !stReversal;
+
+    let label = '';
+    if (stReversal) {
+      label = `⚠️ Smart Trader Berbalik: ${oppName} (${stOppPct.toFixed(0)}%) • Berlawanan`;
+    } else if (stAligned) {
+      label = `🧠 Smart Trader ${targetSide} (${stSamePct.toFixed(0)}%) • Searah`;
+    } else {
+      label = `⚖️ Smart Trader Lemah/Seimbang (${(stLong * 100).toFixed(0)}% L : ${(stShort * 100).toFixed(0)}% S)`;
+    }
+
+    const detail = `Smart Trader: ${(stLong * 100).toFixed(0)}% L / ${(stShort * 100).toFixed(0)}% S | Paus: ${(metrics.whaleLongRatio * 100).toFixed(0)}% L / ${(metrics.whaleShortRatio * 100).toFixed(0)}% S | Ritel: ${(metrics.retailLongRatio * 100).toFixed(0)}% L / ${(metrics.retailShortRatio * 100).toFixed(0)}% S`;
+
+    const whaleAvgEntry = isLong ? metrics.whaleLongAvgEntry : undefined;
+    let whaleDistancePct: number | undefined;
+    if (whaleAvgEntry && whaleAvgEntry > 0 && livePrice && livePrice > 0) {
+      whaleDistancePct = isLong
+        ? ((livePrice - whaleAvgEntry) / whaleAvgEntry) * 100
+        : ((whaleAvgEntry - livePrice) / whaleAvgEntry) * -100;
+    }
+
+    return {
+      whaleLongRatio: metrics.whaleLongRatio,
+      whaleShortRatio: metrics.whaleShortRatio,
+      whaleLongShortRatio: metrics.whaleLongShortRatio,
+      smartTraderLongRatio: stLong,
+      smartTraderShortRatio: stShort,
+      smartTraderAligned: stAligned,
+      retailLongRatio: metrics.retailLongRatio,
+      retailShortRatio: metrics.retailShortRatio,
+      whaleAvgEntry,
+      whaleDistancePct,
+      longWhalePositionsUsdt: metrics.longWhalePositionsUsdt,
+      shortWhalePositionsUsdt: metrics.shortWhalePositionsUsdt,
+      whaleWinratePct: metrics.longWhaleWinratePct,
+      whaleProfitWhales: metrics.longProfitWhales,
+      whaleTotalWhales: metrics.longWhales,
+      label,
+      detail,
+      aligned: stAligned,
+      reversalDetected: stReversal,
+      updatedAt: Date.now(),
+    };
   }
 
   /**

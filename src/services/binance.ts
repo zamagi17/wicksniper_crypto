@@ -36,6 +36,11 @@ export class BinanceFuturesClient {
   private lastWsMessageAt: number = 0;
   private lastWsCloseLog: number = 0;
   private tickerListeners: ((tickers: any[]) => void)[] = [];
+  private rtWsClient: WebSocket | null = null;
+  private rtWatchByOwner: Map<string, Set<string>> = new Map();
+  private rtActiveStreamsKey: string = '';
+  private rtReconnectTimer: NodeJS.Timeout | null = null;
+  private realtimePriceListeners: ((symbol: string, price: number) => void)[] = [];
   private positionCacheTime: number = 0;
   private positionCache: any[] = [];
   private readonly POSITION_CACHE_TTL = 2000; // 2 second cache
@@ -1241,6 +1246,7 @@ export class BinanceFuturesClient {
         `✅ Mode POLLING diaktifkan. Menghentikan WebSocket dan beralih ke REST API ${this.currentPollingIntervalMs}ms (${(this.currentPollingIntervalMs / 1000).toFixed(1)} detik).`
       );
       this.isWsConnected = false;
+      this.closeRealtimeWatchStream(true);
       if (this.wsClient) {
         try {
           this.wsClient.removeAllListeners();
@@ -1290,6 +1296,7 @@ export class BinanceFuturesClient {
         }
         console.log(`⚡ [WEBSOCKET CONNECTED] Terhubung ke Binance Futures All-Market Stream (${this.wsUrl})`);
         logger.log('INFO', '⚡ [MARKET DATA] Binance WebSocket terhubung.');
+        this.syncRealtimeWatchConnection();
       });
 
       this.wsClient.on('message', (raw: WebSocket.Data) => {
@@ -1484,6 +1491,133 @@ export class BinanceFuturesClient {
     return () => {
       this.tickerListeners = this.tickerListeners.filter((fn) => fn !== callback);
     };
+  }
+
+  public onRealtimePrice(callback: (symbol: string, price: number) => void): () => void {
+    this.realtimePriceListeners.push(callback);
+    return () => {
+      this.realtimePriceListeners = this.realtimePriceListeners.filter((fn) => fn !== callback);
+    };
+  }
+
+  public updateRealtimeWatchSymbols(ownerId: string, symbols: string[]): void {
+    const clean = new Set(symbols.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean));
+    if (clean.size === 0) {
+      this.rtWatchByOwner.delete(ownerId);
+    } else {
+      this.rtWatchByOwner.set(ownerId, clean);
+    }
+    this.syncRealtimeWatchConnection();
+  }
+
+  private syncRealtimeWatchConnection(): void {
+    const union = new Set<string>();
+    for (const set of this.rtWatchByOwner.values()) {
+      for (const s of set) union.add(s);
+    }
+    const sorted = Array.from(union).sort();
+    const nextKey = sorted.join(',');
+
+    if (nextKey === this.rtActiveStreamsKey) {
+      if (nextKey === '' || (this.rtWsClient && this.rtWsClient.readyState === WebSocket.OPEN)) {
+        return;
+      }
+    }
+
+    this.rtActiveStreamsKey = nextKey;
+    if (nextKey === '' || this.currentDataSource !== 'WEBSOCKET') {
+      this.closeRealtimeWatchStream(false);
+      return;
+    }
+
+    void this.connectRealtimeWatchStream(sorted, nextKey);
+  }
+
+  private closeRealtimeWatchStream(preserveKey: boolean = false) {
+    if (this.rtReconnectTimer) {
+      clearTimeout(this.rtReconnectTimer);
+      this.rtReconnectTimer = null;
+    }
+    if (!preserveKey) {
+      this.rtActiveStreamsKey = '';
+    }
+    if (this.rtWsClient) {
+      try {
+        this.rtWsClient.removeAllListeners();
+        this.rtWsClient.terminate();
+      } catch {}
+      this.rtWsClient = null;
+    }
+  }
+
+  private async connectRealtimeWatchStream(symbols: string[], expectedKey: string) {
+    this.closeRealtimeWatchStream(true);
+    if (symbols.length === 0 || this.currentDataSource !== 'WEBSOCKET' || this.rtActiveStreamsKey !== expectedKey) {
+      return;
+    }
+    try {
+      const domain = this.wsDomains[this.wsDomainIndex] || 'fstream.binance.com';
+      const streams = symbols.map((s) => `${s.toLowerCase()}@aggTrade`).join('/');
+      const url = `wss://${domain}/stream?streams=${streams}`;
+      const agent = await this.getOrCreateDohAgent();
+
+      // Cek ulang setelah await DoH agar tidak membuka socket usang
+      if (this.rtActiveStreamsKey !== expectedKey || this.currentDataSource !== 'WEBSOCKET') return;
+
+      const ws = new WebSocket(url, { agent, handshakeTimeout: 10000 } as any);
+      this.rtWsClient = ws;
+
+      ws.on('open', () => {
+        logger.log('INFO', `⚡ [REALTIME TICK] Terhubung ke @aggTrade stream (${symbols.join(', ')}) untuk kawalan TP/SL instan.`);
+      });
+
+      ws.on('message', (raw: WebSocket.Data) => {
+        try {
+          const parsed = JSON.parse(raw.toString());
+          const payload = parsed?.data || parsed;
+          const sym = payload?.s;
+          const price = parseFloat(payload?.p || '0');
+          if (sym && price > 0) {
+            for (const listener of this.realtimePriceListeners) {
+              listener(sym, price);
+            }
+          }
+        } catch {}
+      });
+
+      ws.on('ping', () => {
+        try { ws.pong(); } catch {}
+      });
+
+      ws.on('close', () => {
+        if (this.rtWsClient === ws) {
+          this.rtWsClient = null;
+        }
+        if (this.rtActiveStreamsKey === expectedKey && this.currentDataSource === 'WEBSOCKET') {
+          if (this.rtReconnectTimer) clearTimeout(this.rtReconnectTimer);
+          this.rtReconnectTimer = setTimeout(() => {
+            this.rtReconnectTimer = null;
+            if (this.rtActiveStreamsKey === expectedKey && this.currentDataSource === 'WEBSOCKET') {
+              void this.connectRealtimeWatchStream(symbols, expectedKey);
+            }
+          }, 2000);
+        }
+      });
+
+      ws.on('error', () => {
+        // Error diikuti event close untuk auto-reconnect
+      });
+    } catch {
+      if (this.rtActiveStreamsKey === expectedKey && this.currentDataSource === 'WEBSOCKET') {
+        if (this.rtReconnectTimer) clearTimeout(this.rtReconnectTimer);
+        this.rtReconnectTimer = setTimeout(() => {
+          this.rtReconnectTimer = null;
+          if (this.rtActiveStreamsKey === expectedKey && this.currentDataSource === 'WEBSOCKET') {
+            void this.connectRealtimeWatchStream(symbols, expectedKey);
+          }
+        }, 3000);
+      }
+    }
   }
 
   public isConnected(): boolean {

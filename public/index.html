@@ -1904,20 +1904,20 @@
             </div>
           </div>
 
-          <!-- HARD FILTER SMART TRADER FLOW (ANTI-MARTINGALE LONG) -->
+          <!-- HARD FILTER SMART TRADER FLOW (WICK SNIPER SHORT & ANTI-MARTINGALE LONG) -->
           <div class="form-row" style="background: rgba(46, 213, 115, 0.05); border: 1px dashed rgba(46, 213, 115, 0.35); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 16px;">
             <div class="form-group" style="grid-column: span 2; margin-bottom: 8px;">
               <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; color: #2ed573;">
                 <input type="checkbox" id="cfg-am-smart-trader-filter-enabled" onchange="toggleAmSmartTraderFilter()" style="width: 16px; height: 16px; accent-color: #2ed573;" checked>
-                🧠 Hard Filter Smart Trader Flow (Khusus Anti-Martingale LONG) <span class="badge-tag badge-wick-only">🚀 Anti-Martingale</span>
+                🧠 Hard Filter Smart Trader Flow (Wick Sniper SHORT &amp; Anti-Martingale LONG) <span class="badge-tag badge-wick-only">🛡️ Pre-Entry Guard</span>
               </label>
-              <small class="form-hint">Hanya izinkan entry LONG jika aliran Smart Trader searah sebelum Layer 0 dieksekusi (memblokir sinyal berbalik arah / SHORT).</small>
+              <small class="form-hint">Hanya izinkan entry jika aliran Smart Trader searah (SHORT untuk Wick Sniper, LONG untuk Anti-Martingale) sebelum Layer 0 dieksekusi.</small>
             </div>
             <div id="cfg-am-smart-trader-params" style="grid-column: span 2; display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start;">
               <div class="form-group" style="flex: 1; min-width: 150px;">
-                <label>Min Smart Trader Long (%)</label>
+                <label>Min Smart Trader Searah (%)</label>
                 <input type="number" id="cfg-am-smart-trader-min-long-pct" min="1" max="100" step="1" class="form-control" placeholder="55" value="55">
-                <small class="form-hint">Minimal rasio Long (Default: 55%)</small>
+                <small class="form-hint">Minimal rasio searah SHORT/LONG (Default: 55%)</small>
               </div>
               <div class="form-group" style="flex: 1; min-width: 150px;">
                 <label>Cooldown Ditolak (Menit)</label>
