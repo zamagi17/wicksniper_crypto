@@ -638,7 +638,9 @@ export class WickSniperEngine {
   private initListeners() {
     this.scanner.onSpike((alert: SpikeAlert) => {
       userLogContext.run(this.userId, () => {
-        this.handleSpikeAlert(alert);
+        this.handleSpikeAlert(alert).catch((err: any) => {
+          logger.log('ERROR', `❌ [SPIKE HANDLER ERROR] ${alert.symbol}: ${err?.message || err}`, alert.symbol);
+        });
       });
     });
 
@@ -702,7 +704,12 @@ export class WickSniperEngine {
     const isAntiM = strat === 'WICK_SNIPER_ANTI_MARTINGALE';
     this.scanner.setSuppressExhaustion(isAntiM);
     this.scanner.setIsAntiMartingale(isAntiM);
-    if (!this.isRunning) return;
+    if (!this.isRunning) {
+      // Pastikan scanner tetap mati saat bot stopped meskipun updateConfig() baru dijalankan
+      this.scanner.stop();
+      this.smartMoneyScanner.stop();
+      return;
+    }
     if (strat !== 'SMART_MONEY') {
       this.scanner.start();
     } else {
@@ -1113,11 +1120,13 @@ export class WickSniperEngine {
       alert.id = `${this.userId}_${alert.id}`;
     }
     if (this.config.triggerStrategy === 'SMART_MONEY') {
-      return; // Mode Smart Money murni aktif; jangan tembak lonjakan wick
+      this.recordSkippedSpike(alert, 'Strategi aktif Smart Money murni (abaikan spike wick)', 'SHORT');
+      return;
     }
     const isAntiMartingaleLong = this.config.triggerStrategy === 'WICK_SNIPER_ANTI_MARTINGALE';
     if (isAntiMartingaleLong && alert.isExhaustion) {
-      return; // Anti-Martingale wajib LONG; abaikan sinyal Exhaustion Reversal SHORT
+      this.recordSkippedSpike(alert, 'Anti-Martingale wajib LONG (abaikan Exhaustion Reversal SHORT)', 'LONG');
+      return;
     }
     const defaultSide: 'SHORT' | 'LONG' = isAntiMartingaleLong ? 'LONG' : 'SHORT';
     const symbol = alert.symbol;
@@ -1915,37 +1924,22 @@ export class WickSniperEngine {
               threshold: `-${minPullbackPct}% ≤${maxWaitSec}s`,
             });
 
-            // Re-validasi Vol Ratio segar (bypass cache 8s) pasca tunggu pullback 5-12 detik
-            if (hasVolFilterCfg) {
+            // Re-validasi batas atas maxVolRatio pasca tunggu pullback (hindari gagal palsu akibat pergantian menit :00s pada minVolRatio)
+            if (maxVolCfg > 0) {
               const freshInd = await this.fetchMarketIndicators(symbol, confirmedEntryPrice, true).catch(() => null);
               if (freshInd) {
                 indicators = freshInd;
               }
               const freshVr = freshInd?.volRatio;
               const vrCheckItem = filterChecks.find((c) => c.key === 'volRatio');
-              const freshVrStr = freshVr !== undefined ? `${freshVr.toFixed(1)}x` : 'N/A';
-              if (freshVr === undefined) {
-                failedCooldowns.push(2);
-                if (vrCheckItem) {
-                  vrCheckItem.passed = false;
-                  vrCheckItem.actual = 'N/A';
-                  vrCheckItem.reason = 'Vol Ratio pasca-pullback gagal dihitung (proteksi blind entry)';
-                }
-              } else {
+              if (freshVr !== undefined) {
+                const freshVrStr = `${freshVr.toFixed(1)}x`;
                 if (vrCheckItem) vrCheckItem.actual = freshVrStr;
-                const failMinFresh = minVolCfg > 0 && freshVr < minVolCfg;
-                const failMaxFresh = maxVolCfg > 0 && freshVr > maxVolCfg;
-                if (failMinFresh || failMaxFresh) {
-                  failedCooldowns.push(
-                    failMaxFresh
-                      ? (scannerCfg?.maxVolRatioCooldownMinutes ?? defaultCooldownMins ?? 10)
-                      : (scannerCfg?.minVolRatioCooldownMinutes ?? defaultCooldownMins ?? 5)
-                  );
+                if (freshVr > maxVolCfg) {
+                  failedCooldowns.push(scannerCfg?.maxVolRatioCooldownMinutes ?? defaultCooldownMins ?? 10);
                   if (vrCheckItem) {
                     vrCheckItem.passed = false;
-                    vrCheckItem.reason = failMaxFresh
-                      ? `Breakout volume pasca-pullback ${freshVrStr} > ${maxVolCfg}x`
-                      : `Volume pasca-pullback tipis ${freshVrStr} < ${minVolCfg}x`;
+                    vrCheckItem.reason = `Breakout volume pasca-pullback ${freshVrStr} > ${maxVolCfg}x`;
                   }
                 }
               }
@@ -2011,12 +2005,20 @@ export class WickSniperEngine {
           `🚀 [MOMENTUM LONG TRIGGER] ${symbol} memenuhi kriteria Super-Trend/Squeeze: Lonjakan +${alert.surgePct}%, Volume 1m ${indicators.volRatio.toFixed(1)}x rata-rata, Funding: ${indicators.fundingRatePct !== undefined ? indicators.fundingRatePct.toFixed(3) + '%' : 'N/A'}. Mengalihkan ke eksekusi LONG!`,
           symbol
         );
-        alert.status = 'EXECUTING';
-        await this.deployLongPosition(symbol, confirmedEntryPrice, alert, indicators);
+        const longRes = await this.deployLongPosition(symbol, confirmedEntryPrice, alert, indicators);
+        if (longRes.entered) {
+          alert.status = 'EXECUTING';
+          alert.paramsSnapshot = {
+            ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
+            strategy: 'MOMENTUM_LONG',
+          };
+          await db.saveSpike(alert).catch(() => {});
+        } else {
+          this.recordSkippedSpike(alert, longRes.skipReason || 'Gagal membuka posisi Momentum LONG', 'LONG');
+        }
         return;
       }
 
-      alert.status = 'EXECUTING';
       if (alert.isExhaustion) {
         alert.paramsSnapshot = {
           ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
@@ -2047,9 +2049,19 @@ export class WickSniperEngine {
         };
         logger.log('SNIPER', `🚨 [SPONGE SPIKE DETECTED] ${symbol} melonjak +${alert.surgePct}% dalam ${alert.lookbackSeconds}s! Menembakkan Jaring SHORT bertingkat...`, symbol);
       }
-      db.saveSpike(alert).catch(() => { });
 
-      await this.deployGridLadder(symbol, confirmedEntryPrice, alert.surgePct, alert.lookbackSeconds, alert, indicators);
+      const deployRes = await this.deployGridLadder(symbol, confirmedEntryPrice, alert.surgePct, alert.lookbackSeconds, alert, indicators);
+      if (deployRes.entered) {
+        alert.status = 'EXECUTING';
+        db.saveSpike(alert).catch(() => { });
+      } else {
+        this.recordSkippedSpike(alert, deployRes.skipReason || 'Order gagal dibuka ke posisi aktif', simulationSide);
+      }
+    } catch (err: any) {
+      logger.log('ERROR', `❌ [SPIKE DEPLOY ERROR] ${symbol}: ${err?.message || err}`, symbol);
+      if (!this.activePositions.has(symbol)) {
+        this.recordSkippedSpike(alert, `Error eksekusi: ${err?.message || 'Internal error'}`, defaultSide);
+      }
     } finally {
       // Lepaskan kunci konkurensi (slot kini sudah resmi tercatat di this.activePositions atau dibatalkan)
       this.deployingSymbols.delete(symbol);
@@ -2064,7 +2076,7 @@ export class WickSniperEngine {
     currentPrice: number,
     alert: SpikeAlert,
     indicators?: any
-  ) {
+  ): Promise<{ entered: boolean; skipReason?: string }> {
     const longCfg = this.config.momentumLong || { enabled: true };
     const leverage = longCfg.leverage || this.config.leverage || 5;
     const prec = binanceFutures.getPrecision(symbol);
@@ -2088,6 +2100,11 @@ export class WickSniperEngine {
       plannedQty = (prec.minNotional * 1.05) / currentPrice;
     }
     const qty = parseFloat(binanceFutures.formatQty(symbol, plannedQty));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      const skipReason = `Kuantitas order ${symbol} tidak valid (${qty})`;
+      logger.log('WARN', `⚠️ [SKIP TRADE] ${symbol}: ${skipReason}.`, symbol);
+      return { entered: false, skipReason };
+    }
     const actualMargin = (qty * currentPrice) / leverage;
 
     const slMult = isLowVolume ? lowVolSlMult : 1.0;
@@ -2177,12 +2194,6 @@ export class WickSniperEngine {
     };
 
     this.activePositions.set(symbol, initialPos);
-
-    alert.paramsSnapshot = {
-      ...(alert.paramsSnapshot || this.captureParamsSnapshot()),
-      strategy: 'MOMENTUM_LONG',
-    };
-    await db.saveSpike(alert).catch(() => {});
     await this.persistState();
 
     logger.log(
@@ -2202,6 +2213,7 @@ export class WickSniperEngine {
     );
 
     this.broadcastStatus();
+    return { entered: true };
   }
 
   /**
@@ -2214,7 +2226,7 @@ export class WickSniperEngine {
     lookbackSeconds: number = 20,
     alert?: SpikeAlert,
     indicators?: any
-  ) {
+  ): Promise<{ entered: boolean; skipReason?: string }> {
     const gridCfg = this.config.grid;
     const exitCfg = this.config.exit;
     let leverage = this.config.leverage || 5;
@@ -2245,13 +2257,20 @@ export class WickSniperEngine {
     const layer0Qty = parseFloat(binanceFutures.formatQty(symbol, layer0Planned));
     const layer0ActualMargin = (layer0Qty * currentPrice) / leverage;
 
+    if (!Number.isFinite(layer0Qty) || layer0Qty <= 0 || !Number.isFinite(layer0ActualMargin)) {
+      const skipReason = `Kuantitas Layer 0 ${symbol} tidak valid (${layer0Qty})`;
+      logger.log('WARN', `⚠️ [SKIP TRADE] ${symbol}: ${skipReason}.`, symbol);
+      return { entered: false, skipReason };
+    }
+
     if (layer0ActualMargin > gridCfg.maxTotalMarginPerCoin) {
+      const skipReason = `Margin min Layer 0 ($${layer0ActualMargin.toFixed(2)}) > batas maxTotalMarginPerCoin ($${gridCfg.maxTotalMarginPerCoin})`;
       logger.log(
         'WARN',
         `⚠️ [SKIP TRADE] ${symbol}: Margin minimum Layer 0 ($${layer0ActualMargin.toFixed(2)}) melebihi batas maxTotalMarginPerCoin ($${gridCfg.maxTotalMarginPerCoin}). Koin dibatalkan untuk melindungi modal.`,
         symbol
       );
-      return;
+      return { entered: false, skipReason };
     }
 
     const layer0VolumeUsdt = parseFloat((layer0Qty * currentPrice).toFixed(2));
@@ -2457,8 +2476,9 @@ export class WickSniperEngine {
       try {
         const existingLivePos = await binanceFutures.getOpenPosition(symbol);
         if (existingLivePos && Math.abs(existingLivePos.positionAmt) > 0) {
+          const skipReason = `Posisi aktif sudah ada di Binance pada ${symbol} (${Math.abs(existingLivePos.positionAmt)})`;
           logger.log('WARN', `⚠️ [BLOCK DUPLICATE ENTRY] ${symbol} sudah punya posisi aktif di Binance (${Math.abs(existingLivePos.positionAmt)}). Membatalkan order tambahan agar tidak avg down.`);
-          return;
+          return { entered: false, skipReason };
         }
       } catch (e: any) {
         logger.log('WARN', `⚠️ [BLOCK DUPLICATE ENTRY] Gagal cek posisi live ${symbol}: ${e.message}`);
@@ -2507,7 +2527,7 @@ export class WickSniperEngine {
         const cooldownMins = isNotWhitelisted ? 120 : (this.config.scanner.cooldownMinutes || 20);
         this.scanner.setCooldown(symbol, cooldownMins);
         logger.log('INFO', `⏳ [AUTO-COOLDOWN] ${symbol} diberi cooldown ${cooldownMins} menit untuk mencegah spam order gagal.`, symbol);
-        return;
+        return { entered: false, skipReason: `Order Binance Layer 0 gagal: ${errMsg}` };
       }
       layers[0].orderId = String(res0.orderId);
 
@@ -2767,6 +2787,7 @@ export class WickSniperEngine {
       this.activePositions.set(symbol, initialPos);
     }
     this.persistState();
+    this.broadcastStatus();
 
     telegram.notifyNewOrder(
       initialPos,
@@ -2793,6 +2814,7 @@ export class WickSniperEngine {
 
     // Asinkron perkaya snapshot indikator pasar saat Entry (0ms delay pada eksekusi order)
     this.enrichMarketSnapshot(initialPos, surgePct, lookbackSeconds).catch(() => {});
+    return { entered: true };
   }
 
   /**
@@ -6646,7 +6668,7 @@ export class WickSniperEngine {
           if (prevCandles.length > 0) {
             const totalVol = prevCandles.reduce((acc: number, k: any) => acc + parseFloat(k[7] || '0'), 0);
             avgVol1mUsdt = Math.round(totalVol / prevCandles.length);
-            if (avgVol1mUsdt > 0 && vol1mUsdt > 0) {
+            if (avgVol1mUsdt > 0 && vol1mUsdt >= 0) {
               volRatio = Math.round((vol1mUsdt / avgVol1mUsdt) * 10) / 10;
             }
           }
@@ -9337,7 +9359,8 @@ export class WickSniperEngine {
     const stSamePct = stSame * 100;
     const stOppPct = stOpp * 100;
     const oppName = isLong ? 'SHORT' : 'LONG';
-    const stReversal = stOpp >= 0.58;
+    const reversalOppFloor = Math.max(0.58, 1 - minSameSidePct / 100);
+    const stReversal = minSameSidePct < 42 ? stOpp > reversalOppFloor : stOpp >= 0.58;
     const stAligned = stSamePct >= minSameSidePct && stSame >= 0.52 && !stReversal;
 
     let label = '';

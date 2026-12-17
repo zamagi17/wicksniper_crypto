@@ -1811,15 +1811,15 @@ export class BinanceFuturesClient {
       const [topAccRes, posRes, globalRes] = await Promise.all([
         client.get('/futures/data/topLongShortAccountRatio', {
           params: { symbol, period, limit: 1 },
-          timeout: 1200,
+          timeout: 2200,
         }).catch(() => null),
         client.get('/futures/data/topLongShortPositionRatio', {
           params: { symbol, period, limit: 1 },
-          timeout: 1200,
+          timeout: 2200,
         }).catch(() => null),
         client.get('/futures/data/globalLongShortAccountRatio', {
           params: { symbol, period, limit: 1 },
-          timeout: 1200,
+          timeout: 2200,
         }).catch(() => null),
       ]);
 
