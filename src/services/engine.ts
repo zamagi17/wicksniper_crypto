@@ -6669,7 +6669,14 @@ export class WickSniperEngine {
             const totalVol = prevCandles.reduce((acc: number, k: any) => acc + parseFloat(k[7] || '0'), 0);
             avgVol1mUsdt = Math.round(totalVol / prevCandles.length);
             if (avgVol1mUsdt > 0 && vol1mUsdt >= 0) {
-              volRatio = Math.round((vol1mUsdt / avgVol1mUsdt) * 10) / 10;
+              // Candle berjalan (unclosed) terakumulasi dari awal menit; tanpa
+              // normalisasi, volRatio ~ detik/60 x vol sebenarnya (mis. spike
+              // di detik ke-6 selalu terbaca 0.1x padahal volume sedang meledak).
+              const elapsedMs = Date.now() - (currentCandle[0] as number);
+              const normVol = elapsedMs > 2000 && elapsedMs < 60000
+                ? vol1mUsdt * (60000 / elapsedMs)
+                : vol1mUsdt;
+              volRatio = Math.round((normVol / avgVol1mUsdt) * 10) / 10;
             }
           }
 
