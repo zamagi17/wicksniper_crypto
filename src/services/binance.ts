@@ -1232,6 +1232,20 @@ export class BinanceFuturesClient {
   private currentPollingIntervalMs: number = 1000;
 
   /**
+   * Menutup instance WebSocket secara aman tanpa melempar unhandled 'error'.
+   * removeAllListeners() menghapus handler error, sehingga terminate() pada
+   * socket yang masih CONNECTING melempar event error yg menabrak proses Node.
+   */
+  private safeTerminateWs(ws: WebSocket | null): void {
+    if (!ws) return;
+    try {
+      ws.removeAllListeners();
+      ws.on('error', () => {});
+      ws.terminate();
+    } catch {}
+  }
+
+  /**
    * Menghubungkan ke All-Market Ticker WebSocket Stream (!ticker@arr)
    */
   public async startTickerWebSocket(dataSource?: 'WEBSOCKET' | 'POLLING', pollingIntervalMs?: number) {
@@ -1247,13 +1261,8 @@ export class BinanceFuturesClient {
       );
       this.isWsConnected = false;
       this.closeRealtimeWatchStream(true);
-      if (this.wsClient) {
-        try {
-          this.wsClient.removeAllListeners();
-          this.wsClient.terminate();
-        } catch {}
-        this.wsClient = null;
-      }
+      this.safeTerminateWs(this.wsClient);
+      this.wsClient = null;
       if (this.wsReconnectTimer) {
         clearTimeout(this.wsReconnectTimer);
         this.wsReconnectTimer = null;
@@ -1272,10 +1281,7 @@ export class BinanceFuturesClient {
     }
 
     if (this.wsClient) {
-      try {
-        this.wsClient.removeAllListeners();
-        this.wsClient.terminate();
-      } catch {}
+      this.safeTerminateWs(this.wsClient);
       this.wsClient = null;
     }
 
@@ -1370,10 +1376,7 @@ export class BinanceFuturesClient {
           this.isWsConnected = false;
           this.startFastTickerStream(this.currentPollingIntervalMs);
           this.rotateWsDomain();
-          try {
-            this.wsClient?.removeAllListeners();
-            this.wsClient?.terminate();
-          } catch {}
+          this.safeTerminateWs(this.wsClient);
           this.wsClient = null;
           this.startTickerWebSocket();
         }
@@ -1542,10 +1545,7 @@ export class BinanceFuturesClient {
       this.rtActiveStreamsKey = '';
     }
     if (this.rtWsClient) {
-      try {
-        this.rtWsClient.removeAllListeners();
-        this.rtWsClient.terminate();
-      } catch {}
+      this.safeTerminateWs(this.rtWsClient);
       this.rtWsClient = null;
     }
   }
